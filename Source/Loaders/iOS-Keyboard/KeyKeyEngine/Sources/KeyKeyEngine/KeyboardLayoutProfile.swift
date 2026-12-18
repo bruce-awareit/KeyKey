@@ -52,6 +52,10 @@ public struct KeyboardLayoutProfile: Equatable, Identifiable, Sendable {
         public let keySplit: Int
         public let compositionSplit: Int
         public let candidateSplit: Int
+
+        public func punctuation(for plane: Plane) -> [String] {
+            plane == .numberSymbols ? [",", ".", "､", "?"] : punctuation
+        }
     }
 
     /// Horizontal key geometry is independent of the engine's input plane.
@@ -172,7 +176,7 @@ public struct KeyboardLayoutProfile: Equatable, Identifiable, Sendable {
         id: "aligned", displayName: "對齊",
         portrait: OriginalFullLayout.placements, landscape: OriginalFullLayout.placements,
         functionKeys: ["MODE", "SYMBOL", "SETTINGS", "，", "SPACE", "。", "BACKSPACE", "ENTER"],
-        functionWeights: ["MODE": 1.65, "SPACE": 3.8, "BACKSPACE": 1.4, "ENTER": 1.4],
+        functionWeights: ["MODE": 1.65, "SPACE": 3.8, "BACKSPACE": 1.4, "ENTER": 2.2],
         keySpacing: 3, stripSpacing: 2, compositionCellCount: 11, splitGeometry: nil,
         portraitMetrics: .portrait, compactMetrics: .compact, wideMetrics: .pad
     )
@@ -183,7 +187,7 @@ public struct KeyboardLayoutProfile: Equatable, Identifiable, Sendable {
         id: "aligned-split", displayName: "對齊分離", portrait: aligned.portrait, landscape: aligned.landscape,
         functionKeys: ["MODE", "SYMBOL", "SETTINGS", "SPACE", "BACKSPACE", "ENTER"],
         functionWeights: ["MODE": 1.5, "SYMBOL": 1.25, "SETTINGS": 1.25,
-                          "SPACE": 2, "BACKSPACE": 2, "ENTER": 2],
+                          "SPACE": 2, "BACKSPACE": 2, "ENTER": 2.8],
         keySpacing: aligned.keySpacing, stripSpacing: aligned.stripSpacing,
         compositionCellCount: aligned.compositionCellCount,
         splitGeometry: SplitGeometry(punctuation: ["，", "。", "、", "？"],
@@ -330,12 +334,12 @@ private enum OriginalFullLayout {
         ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-"],
         ["!", "@", "#", "$", "%", "^", "&", "*", "(", ")", "_"],
         ["+", "=", "[", "]", "{", "}", "<", ">", "/", "\\", "|"],
-        ["~", "`", "\"", "'", ":", ";", "?", ",", ".", "…", "SHIFT"]
+        ["~", "`", "\"", "'", ":", ";", "?", ",", ".", "...", "SHIFT"]
     ]
 
     static let shiftedNumberRows: [[String]] = [
         ["$", "€", "£", "¥", "₩", "₹", "₽", "¢", "₫", "₱", "฿"],
-        ["＋", "－", "×", "÷", "=", "≠", "≈", "±", "<", ">", "∞"],
+        ["+", "-", "×", "÷", "=", "≠", "≈", "±", "<", ">", "∞"],
         ["←", "→", "↑", "↓", "↔", "↕", "↖", "↗", "↘", "↙", "⇒"],
         ["★", "☆", "●", "○", "■", "□", "▲", "△", "▼", "▽", "SHIFT"]
     ]

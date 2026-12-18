@@ -1,12 +1,17 @@
 # 琦琦輸入法 Windows TSF frontend
 
-Windows 1.5.1 固定使用 Guanyinma Rust 單核心，四種輸入法直接啟用，不提供核心選擇、舊引擎或失敗回退。Rust 接合、使用者資料、建置依賴及少量冒煙入口見 [Windows Guanyinma 接合](../../../docs/GUANYINMA_WINDOWS_ADAPTER.md)。正式版本及發布狀態另依下文與安裝指南。
+Windows 1.5.6 固定使用 Guanyinma Rust 單核心，四種輸入法直接啟用，不提供核心選擇、舊引擎或失敗回退。Rust 接合、使用者資料、建置依賴及少量冒煙入口見 [Windows Guanyinma 接合](../../../docs/GUANYINMA_WINDOWS_ADAPTER.md)。正式版本及發布狀態另依下文與安裝指南。
+
+Windows ARM64 採獨立 EXE／ZIP、原生 ARM64 管理程式與 ARM64X TSF 入口；建置、CI、簽章 profile 及原生驗收界線見 [ARM64 開發與驗收](../../../docs/WINDOWS_ARM64_TSF.md)。既有 x64／x86 預設入口保留；ARM64 尚待原生 runner、實際宿主與安裝驗收，不代表已有正式下載。
 
 倉頡新增可選的「即時候選」與「未打完也能選字」，兩項預設關閉；設定與分層驗證見 [桌面倉頡試用說明](../../../docs/DESKTOP_CANGJIE_PREFIX_TRIAL.md)。
 
 倉頡與簡易的即時候選、錯碼清除及倉頡前綴候選，透過各自獨立的 TSF 全域 compartment 同步至 Windows 搜尋列等受限宿主。設定程式套用及桌面宿主讀取時發布開關；受限宿主只接收並合併至自己的設定檔，再由既有組字送出邊界套用。尚無已發布設定時保留本地值，不回寫隔離預設值；自訂詞與學習不透過此機制共享。
 
-同類設定亦涵蓋注音配置／選字鍵／組字長度／空白與 Esc、候選外觀、快捷鍵與提示聲、輸入法顯示、表格字集／滿碼送出／排序開關及關聯詞來源選擇。同步採固定允許清單與有長度上限的版本化快照，以整數 compartment 傳遞；只在完整版本到達後套用，未變更時重用快照。寫入失敗或不完整資料保留原值、後續輸入重試，不放寬個人檔案權限。自訂詞、學習內容、診斷期限及更新器偏好不在此輸入設定通道內。
+同類設定亦涵蓋注音配置／選字鍵／組字長度／省略聲調／空白與 Esc、候選外觀、快捷鍵與提示聲、輸入法顯示、表格字集／滿碼送出／排序開關及關聯詞來源選擇。同步採固定允許清單與有長度上限的版本化快照，以整數 compartment 傳遞；只在完整版本到達後套用，未變更時重用快照。寫入失敗或不完整資料保留原值、後續輸入重試，不放寬個人檔案權限。自訂詞、學習內容、診斷期限及更新器偏好不在此輸入設定通道內。
+
+設定頁「好打注音進階設定 → 省略聲調」預設關閉。開啟後，使用標準注音可連打
+`sucl` 組成「你好」，按 Enter 送出或按 ↓ 開啟候選，原本聲調鍵仍可使用。
 
 自動更新沿用設定程式：啟動至少 10 分鐘後、且距上次嘗試已滿 7 天才檢查；未到期直接排至每週期限，不逐分鐘輪詢。手動檢查仍可立即執行。
 
@@ -14,8 +19,40 @@ Windows 1.5.1 固定使用 Guanyinma Rust 單核心，四種輸入法直接啟�
 預設開啟，既有設定檔未指定時也採用此預設。四種中文輸入法忽略 Caps Lock 的
 鎖定狀態，英文模式保留大小寫功能；關閉選項恢復原有中文模式行為。設定鍵為
 `IgnoreCapsLockInChinese`，透過執行階段偏好同步至受限宿主。此功能僅在 Windows
-轉接層實作；若日後擴充至其他平台，該平台預設須為關閉。Shift 字母的既有行為維持不變。
-對應原生回歸為 `KeyKeyCapsLockModes`，WPF 設定回歸可加 `-- --caps-lock`。
+轉接層實作；若日後擴充至其他平台，該平台預設須為關閉。
+
+其下的「Shift 輸出英文時依 Caps Lock 燈號切換大小寫」預設關閉，適用四種中文輸入法。
+啟用且忽略 Caps Lock 時，Shift＋英文字母依燈號輸出：燈亮為大寫、燈滅為小寫；
+未按 Shift 仍輸入中文，英文模式及 Ctrl／Alt 快捷鍵沿用原行為。上層關閉時停用此項並保留選擇。
+設定鍵為 `ShiftFollowsCapsLock`；啟用時優先於好打注音既有的 Shift 固定大寫設定，關閉後沿用原設定。
+原生回歸為 `KeyKeyCapsLockModes`，設定回歸為 `KeyKeyCapsLockSettingsControls`（或 `-- --caps-lock`）。
+
+「一般 → 候選字視窗」的「候選視窗主題」預設跟隨 Windows，也可指定淺色或深色；
+設定鍵 `CandidateWindowTheme` 為 `system`／`light`／`dark`。四種輸入法的直排與橫排候選窗
+依主題使用整套背景、文字及反白配色，保留原有紫／綠／黃／紅色系選擇；高對比模式優先使用系統色。
+切換主題會更新已開啟的候選窗，不改尺寸、格數、位置或操作。設定頁下拉選單承接 WPF Fluent 主題，
+確保淺色與深色的彈出清單文字可讀。原生回歸為 `KeyKeyCandidateThemes`，包含 100／150／200% 繪圖；
+設定回歸為 `KeyKeyAppearanceSettingsControls`（或 `-- --appearance`），使用隔離 WPF 視窗驗證明暗對比、
+縮放與套用／重開。需原生畫面檢視時可設定 `KEYKEY_TEST_APPEARANCE_REVIEW_SECONDS`（1～60），
+每個主題顯示測試視窗至指定秒數；不更動 Windows 系統主題或使用者設定。
+
+上述兩個新設定透過 Windows 1.5.6 的 v6 執行階段偏好快照同步至受限宿主。正式版 1.5.3 使用 v5；
+讀取 v1～v5 時，Shift 大小寫選項預設關閉，候選視窗主題預設跟隨 Windows。
+
+「一般 → 快捷鍵與提示聲」提供「單按 Shift 切換中英文」（預設開啟）與「Shift最長按住時間」。
+時間提供 0.3 秒（預設）、0.5 秒、1 秒、5 秒及不限；在上限內放開同側 Shift 才切換，
+不限時則不檢查按住上限。搭配其他按鍵、左右 Shift 混用、失焦或切換 context 都會取消手勢。
+時間是按住上限，不是延遲；設定從下一次新手勢開始使用。關閉時停用選單並保留原選擇，
+Ctrl+Space、已啟用的 Ctrl+反斜線及工作列選單仍可切換中英文。
+設定鍵為 `ToggleInputModeWithShift` 與 `ShiftToggleTimeoutMilliseconds`，時間使用字串
+`300`／`500`／`1000`／`5000`／`unlimited`，缺少或無效時間採 0.3 秒。
+兩項透過 v6 執行階段偏好同步至受限宿主；v1～v5 快照沿用啟用及 0.3 秒預設。
+
+Shift 的局部回歸使用 `KeyKeyShiftToggleBehavior`、`KeyKeyFrontendPreferences`、
+`KeyKeySharedInputMethodProcesses`／`KeyKeySharedInputMethodAppContainer` 與
+`KeyKeyShiftToggleSettingsControls`。WPF 亦可沿用下方命令加 `-- --shift-toggle`，只測
+五個時間選項、套用／重開、停用保留及未儲存變更提醒。原生宿主另驗證 Shift＋字母、
+方向鍵、Space、滑鼠選取及組字／候選中的切換，不以隔離測試代替實際 TSF 宿主。
 
 ## Windows 日常開發型態與測試
 
@@ -107,7 +144,7 @@ Windows frontend 內的更新客戶端仍屬程式變更。可透過 `workflow_d
 上述局部開發驗證當成已發布或已安裝的證據。
 
 Windows **1.5.1** 提供進階設定、讀音輔助、符號表與簡體輸出。
-六平台發布版號為 1.5.1，共用好打注音模型為 1.5.0。1.5.1 的資料升級、完整矩陣及簽章交付條件見 [六平台發布準備](../../../docs/CROSS_PLATFORM_V1_5_1_RELEASE.md)。歷史實作與驗證記錄見
+共用好打注音模型為 1.5.3。1.5.1 的資料升級、完整矩陣及簽章交付條件見 [六平台發布準備](../../../docs/CROSS_PLATFORM_V1_5_1_RELEASE.md)。歷史實作與驗證記錄見
 [Windows v1.3.2 功能驗證](../../../docs/WINDOWS_V1_3_2_FEATURE_VALIDATION.md)。
 
 2026-10-10：依官方 TSF 契約修正模式通知、候選／符號 owner、UI 執行緒失焦、
@@ -293,7 +330,7 @@ reference and is not linked into this DLL.
 
 ### Cangjie and Simplex
 
-Windows 1.5.1 includes Cangjie and Simplex. Older installed DLLs must be upgraded
+Windows includes Cangjie and Simplex. Older installed DLLs must be upgraded
 to use the features in the current release.
 Cangjie retains up to five radicals and queries with Space/Enter; Simplex queries
 at two radicals. Number keys select candidates, Page Up/Down page, Backspace
@@ -413,8 +450,7 @@ the Windows light/dark preference.
 
 ## Prerequisites
 
-- Windows 10 or later; development builds have been launched on Windows 11,
-  while Windows 10 x64/x86 device verification remains pending
+- Windows 10 or later on x64 or x86. Windows 10 has passed Windows host testing. [Verification record](../../../WINDOWS_INSTALL.md#圖片與適用範圍)
 - .NET 10 SDK for building the self-contained settings and deployment apps (not needed on user PCs)
 - Visual Studio 2026 with **Desktop development with C++** (a Visual Studio
   2022 compatibility preset is also included)

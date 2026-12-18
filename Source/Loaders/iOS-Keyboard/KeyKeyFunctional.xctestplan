@@ -50,6 +50,8 @@
         "KeyKeyUITests/testManualSplitKeyboardPreservesCompositionAndPersists()",
         "KeyKeyUITests/testMultiCharacterAssociationsDoNotResizeKeyboard()",
         "KeyKeyUITests/testNativeGlyphSupportAndResetOnIOS()",
+        "KeyKeyUITests/testNumericKeypadPagesAndEqualControlKeys()",
+        "KeyKeyUITests/testSplitNumericKeypadPreservesControlsAndFullWidthPunctuation()",
         "KeyKeyUITests/testPhysicalCangjiePrefixSettingAndNumberSelection()",
         "KeyKeyUITests/testSharedSpaceSelectionAndIndependentDownArrow()",
         "KeyKeyUITests/testSmokeContainerAppLaunchesWithProductionControls()",
@@ -66,7 +68,9 @@
         "KeyKeyUITests/testTouchCangjiePrefixesKeepQiaoSelectable()",
         "KeyKeyUITests/testTouchKeyboardUsesSharedSpaceSetting()",
         "KeyKeyUITests/testTouchSmartHandoffCommitsTextWhenChangingKeyboard()",
-        "KeyKeyUITests/testUserPhraseManagerOpensAndCreatesPhrase()"
+        "KeyKeyUITests/testUserPhraseManagerOpensAndCreatesPhrase()",
+        "KeyKeyUITests/testSmartChineseAppearsImmediatelyWithoutRawPhonetics()",
+        "KeyKeyUITests/testOmissionSpaceAndCompactReadingSeparators()"
       ]
     }
   ],

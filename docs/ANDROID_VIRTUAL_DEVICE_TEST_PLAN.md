@@ -1,10 +1,10 @@
 # Android Virtual Device 完整測試計畫
 
 這份文件是琦琦輸入法 Android 完整發布驗收的回歸規格。只跑 JVM test、成功安裝 APK、打出一個字，
-或只測實體鍵盤，都不能稱為完整 Android 驗收。1.5.0 採 Guanyinma 單核心，完整核心演算法矩陣由
+或只測實體鍵盤，都不能稱為完整 Android 驗收。目前採 Guanyinma 單核心，完整核心演算法矩陣由
 `guanyinma-core.yml` 負責；日常變更依實際受影響的 FE 設定、事件、宿主、版面或建置範圍執行，
 不因純文件或核心局部修改要求六台 AVD 全套。明確進入完整發布驗收時，再依下列裝置矩陣執行並保存
-同一最終來源 APK 的證據，交付條件見 [1.5.0 發布準備](CROSS_PLATFORM_V1_5_0_RELEASE.md)。
+同一最終來源 APK 的證據；來源、版號與正式發布狀態分開核對，建置與發布入口見 [BUILDING.md](../BUILDING.md)。
 
 Pixel 11 開啟「整合底部控制鍵」一段時間後的第一排遮擋症狀與待蒐集資料，見 [Android 直式鍵盤第一排遮擋調查](ANDROID_IME_TOP_ROW_CLIPPING_INVESTIGATION.md)。
 
@@ -44,10 +44,11 @@ AVD 對應表：
 
 ## 測試前準備
 
-在 `Source/Loaders/Android-IME` 執行：
+先依 [Android 建置說明](../Source/Loaders/Android-IME/README.md#建置) 準備已修補的完整 Corretto JDK 25，
+把下例 `JAVA_HOME` 換成實際位置，再於 `Source/Loaders/Android-IME` 執行：
 
 ```sh
-JAVA_HOME='/Applications/Android Studio.app/Contents/jbr/Contents/Home' \
+JAVA_HOME='/path/to/patched-corretto-25/Contents/Home' \
   ./gradlew lintDebug testDebugUnitTest assembleDebug
 shasum -a 256 app/build/outputs/apk/debug/app-debug.apk
 ```
@@ -82,6 +83,47 @@ adb -s emulator-XXXX shell dumpsys input_method
 adb -s emulator-XXXX shell dumpsys window | rg 'KeyKey candidate window|BadToken|InvalidDisplay'
 ```
 
+## 宿主交易的精準回歸
+
+只修改宿主交易時，依[Android 接合契約](GUANYINMA_ANDROID_ADAPTER.md#三種互動-profile-與宿主文字)選下列相關案例，不因此重跑完整 A–M 矩陣。使用已安裝 debug／androidTest APK、已選取琦琦輸入法的可丟棄 API 30 以上 AVD；明確給予 `keykey.isolatedDevice=true`。案例會修改偏好與學習資料，不可在使用者實機執行。
+
+| 鍵盤階段／測試類別 | 精準 selector | 必須觀察的契約 |
+|---|---|---|
+| 觸控／`InitialSelectionProbeInstrumentedTest` | `firstUnavailableSnapshotKeepsCompletedTextEditableAfterItsOwnAck` | null、部分、越界及溢位快照下，不立即 Backspace；等真實批次 ACK 後首字仍可改選，續打「你好」，真游標移動後安全釋放。 |
+| 觸控／同上 | `unknownFirstWriteTemporaryChineseSurvivesHideBeforeAck` | 暫時中文字在 ACK 前收到 hide 生命週期回呼仍保留；舊組字結束，後續輸入不重送。這是公開回呼接合，不代表系統 hide 動畫測試。 |
+| 觸控／同上 | `unknownFirstWriteCaretMovePreservesChineseBeforeAck` | 真正移動至暫時 marked 中文前，核對原字後解除標記、保留字與游標；「前:你」接著輸入「好」須為「前:好你」，不可覆蓋「你」。 |
+| 實體／`HostTransactionSafetyInstrumentedTest` | `rejectedCommitStopsBeforeReplacingTheRemainingComposition` | 同程序公開 IC 拒絕前段 commit 後，不得繼續寫尾段或移游標；效果仍待確認，後續核心輸入不越過拒絕。 |
+| 實體／同上 | `removedComposingSpanAndRealHostCaretMoveDoNotReplayOldComposition` | 真 TextView 解除 marked range 並移動游標後，原句不重插；下一字在新游標插入且保留舊文字。 |
+
+觸控三案在 `hw.keyboard=no` 的 cold-boot 階段執行：
+
+```sh
+for scenario in firstUnavailableSnapshotKeepsCompletedTextEditableAfterItsOwnAck \
+  unknownFirstWriteTemporaryChineseSurvivesHideBeforeAck \
+  unknownFirstWriteCaretMovePreservesChineseBeforeAck
+do
+  adb -s "$KEYKEY_TEST_SERIAL" shell am instrument -w -r \
+    -e keykey.isolatedDevice true \
+    -e class "tw.chichi77.keykey.android.InitialSelectionProbeInstrumentedTest#$scenario" \
+    tw.chichi77.keykey.android.test/androidx.test.runner.AndroidJUnitRunner
+done
+```
+
+實體兩案另在 `hw.keyboard=yes` 的 cold-boot 階段執行：
+
+```sh
+for scenario in rejectedCommitStopsBeforeReplacingTheRemainingComposition \
+  removedComposingSpanAndRealHostCaretMoveDoNotReplayOldComposition
+do
+  adb -s "$KEYKEY_TEST_SERIAL" shell am instrument -w -r \
+    -e keykey.isolatedDevice true \
+    -e class "tw.chichi77.keykey.android.HostTransactionSafetyInstrumentedTest#$scenario" \
+    tw.chichi77.keykey.android.test/androidx.test.runner.AndroidJUnitRunner
+done
+```
+
+保存各案實際文字、組字／候選、游標、marked range 與待確認意圖的結果及失敗證據；略過不算通過。這些案例只驗對應 FE 宿主契約，不宣稱第三方 App、長時間使用或完整裝置矩陣均已驗收。
+
 ## 每台必測矩陣
 
 以下 A 到 L 必須在六台 AVD 各跑一次。
@@ -91,13 +133,15 @@ adb -s emulator-XXXX shell dumpsys window | rg 'KeyKey candidate window|BadToken
 - 首頁可啟動，標題下顯示與 APK 一致的版本號；狀態列、cutout、導覽列不遮住標題、
   版本、說明與三個按鈕。
 - 「啟用輸入法」、「選擇琦琦輸入法」、「調整設定」都能開啟正確頁面。
-- 設定頁初始顯示四個收合區塊：注音與選字、外觀與操作、實體鍵盤、關聯詞詞庫；
-  展開「外觀與操作」後，可找到直式／橫式鍵盤高度、十段震動、觸控按鍵預覽及
-  紫／綠／黃／紅候選底色。直式／橫式高度各有九段；展開其他區塊後，
-  實體浮窗與直／橫排列及 30 個詞庫均存在。
-  收合時仍能看到注音模式、Bigram 狀態與詞庫啟用數；旋轉後保持展開與捲動位置。
-  未贊助時「支持開發」在四組之前；贊助完成後移到詞庫區塊之後並改顯示感謝文字。
-  新安裝兩個高度都是 100%，候選底色為紫色。
+- 設定頁可選好打注音、傳統注音、倉頡與簡易；「繁體中文轉簡體」位於輸入法下方，預設關閉。
+  四個收合區塊為「注音與選字」、「倉頡與簡易」、「外觀與操作」及「實體鍵盤」。
+  各選項右側的 ⓘ 可開啟說明窗，關閉後仍留在同一設定位置。「好打注音說明」使用相同入口，
+  不再顯示舊版的注音鍵盤／上下文摘要列。「好打注音省略聲調」預設關閉，排在
+  「好打注音使用空白鍵選字」之前；五種注音鍵位均可選。
+  「外觀與操作」提供「調整鍵盤高度」、版面、鍵帽間隔、字體、刪除鍵位置、震動、按鍵預覽及候選底色。
+  高度以拖曳預覽調整，沒有直式／橫式百分比選單；新安裝採目前方向的預設高度與底部留白，候選底色為紫色。
+  關聯詞詞庫從琦琦輸入法 App 的獨立頁面調整，鍵盤設定不再列出所有詞庫 checkbox。
+  旋轉後保持展開與捲動位置；「支持開發」依未贊助／已贊助狀態顯示原有位置與感謝文字。
 - 重開 App／切換輸入欄位後，震動、兩個虛擬鍵盤高度、預覽、候選底色、浮窗排列、
   全半形及詞庫選擇維持預期狀態。
 
@@ -110,13 +154,22 @@ adb -s emulator-XXXX shell dumpsys window | rg 'KeyKey candidate window|BadToken
 
 直式與橫式各自驗證：
 
+- 注入螢幕座標前，確認 IME 的顯示動畫已結束，並等待實際 frame／inset 穩定。`getLocationOnScreen()`
+  與 view 尺寸穩定時，系統的 Surface／輸入座標轉換仍可能在移動。專用宿主可透過公開
+  `WindowInsetsAnimation.Callback` 觀察開始、進度與結束，維持原 insets 與子樹派送；若等待期間
+  動畫或視窗 attachment 改變，重新取得穩定位置後只送一次真實點擊。觀測 callback 會讓宿主參與動畫協作，
+  診斷須保留原時序的失敗及實際派送座標，不以加入觀測後未重現就宣稱產品已修正。
 - 候選列、四排 11 個等寬鍵及功能列完整；沒有裁切、重疊、跳位或被系統地球鍵／手勢條遮住。
 - 觸控鍵盤僅保留與鍵盤視窗重疊的底部系統控制列或導覽列空間。Android 8 的獨立導覽列
   上方應緊接鍵帽邊距。Android 17 切換整合模式時，確認地球鍵可用，並分別驗證手勢與三鍵導覽。
   拖曳下緣新增的自訂留白須分方向儲存，貼底後仍能重新往上拖曳。
-- 分別把直式與橫式設為 50%、100%、200%，確認只改目前方向的觸控鍵盤內容高度，
-  每個尺寸都可點到最上與最下排，旋轉後套用另一個方向的設定。接上實體鍵盤後，底部
-  候選列與浮動候選字窗尺寸都不得隨這兩個設定改變。
+- 在「調整鍵盤高度」分別拖曳直式與橫式的上下緣。移動上緣時下緣固定，移動下緣時上緣固定；
+  貼底後不能再往下拉，仍可往上拉出自訂留白。拖曳期間隱藏鍵帽，放開後按最終尺寸恢復字級與間隔。
+  無效的指標座標不得開始拖曳或改寫預覽；放開事件缺少有效座標時，保留最後有效位置並恢復鍵帽。取消拖曳仍回復拖曳前尺寸。
+  驗證「取消」、「完成」及「恢復預設」，並比較預覽與真實輸入欄位的高度及留白。
+  每個尺寸都可點到最上與最下排；旋轉、重新叫出鍵盤後套用該方向各自保存的高度與留白。
+  Android 11 的原生旋轉過場可能在 Java 排版完成後繼續變換觸控區域。高度預覽的幾何功能單案只在自身執行期間暫停系統過場，並以 `finally` 逐項恢復原值；保留原拖曳及儲存斷言。旋轉動畫本身的互動驗證另行處理。
+  接上實體鍵盤後，底部候選列與浮動候選字窗不套用觸控鍵盤的自訂高度。
 - 注音與實體鍵位雙標籤正確，直式聲調 `ˊˇˋ˙` 大小、位置及鍵位 baseline 正常。
 - Enter 外框、Backspace、Shift、Emoji、符、設、逗號、空白、句號均正常顯示。
 - 旋轉時正在組的字、候選與鍵盤模式不會 crash；旋轉後再重新輸入可正常選字。
@@ -129,6 +182,22 @@ adb -s emulator-XXXX shell dumpsys window | rg 'KeyKey candidate window|BadToken
 - 送出含變體、膚色或 ZWJ 的 Emoji，Backspace 一次刪除一個完整可見圖形。
 - 組字／候選開啟時，以觸控改游標及建立 selection，舊 reading 必須清除；IME 自己更新 composing、
   確定候選及產生關聯詞時不可被誤清。
+- 對同一欄位延遲回報選取位置時，首個注音不可提早成為已確認文字；至少驗證首字讀音與完成「請假」
+  後的文字仍在正確組字範圍，不只比較 App 最後的字串。回報合併或超過原有時間窗時仍要保留候選；
+  真正移動游標或選取範圍則按既有規則結束舊組字，不吞掉使用者操作。
+- 欄位沒有提供初始游標位置時，驗證「你好」仍有兩個可逐字換選的格子，點第一格可改成「妳好」。
+  若需取得初始位置，只在未知位置的首次實際寫入前做有界處理；不可憑不完整內容猜絕對位置，
+  一般已有位置的打字流程不增加遠端查詢。另驗證同一 App 行程的欄位不會阻塞鍵盤。
+- 旋轉或重啟同一欄位時，即使 `EditorInfo` 仍回報舊的正數位置，也須依當前完整快照接續輸入。
+  已有「你好」後再打注音或拼音，組字格、候選與宿主範圍都須正確；真正移動游標後不得沿用舊尾段的刪改權。
+  有效的重啟校準與 marked-range 驗證共用一次快照；重啟時快照尚不可用，不耗掉首次實際寫入前的一次定位機會，只有本地讀音時不增加查詢。另保留缺少／不符快照及無連線的安全退路。
+  以 Threads 型態的全文快照（`partialStartOffset = -1`、`partialEndOffset` 仍為文字長度）驗證：重開 App 後輸入「真」，首字與後續「得很貴」保留在可修改組字格；仍拒絕真正的部分更新、越界座標及舊連線回報。
+- 系統返回鍵與鍵盤「▼」都保留已完成中文字、取消未完成注音或字根；重新叫出後不重送舊內容。
+  四種輸入法、好打省略聲調開／關、已有前段文字、重複收鍵盤回呼及失去輸入連線分別驗證；
+  切換欄位／輸入法與旋轉的既有交接行為另測，不拿正常收鍵盤的規則代替。
+  收起完成不能只看宿主 `WindowInsets.Type.ime()` 的 `isVisible=false`：系統可在動畫開始時先更新這個目標狀態。
+  應同時等 `InputMethodService.isInputViewShown()` 與實際 IME decor 的 `isShown()` 均為 false，再做原本精確的文字、
+  引擎與重開檢查。調查時保留旗標先改與真正隱藏後的兩份狀態，不以盲等固定秒數或放寬輸出掩蓋差異。
 - 一般候選角標為 1–9；沒有候選時角標仍留在候選格中，不閃爍或被清空。
 - 紫、綠、黃、紅四種候選底色都要逐一切換；一般候選第一項立即反白，黃底使用黑字，
   其他底色使用白字，淺色／深色背景都可讀。
@@ -193,20 +262,22 @@ App 若錯報或不報 `inputType`，確認安全退回一般文字，不 crash�
 
 先關閉「實體鍵盤使用浮動候選字窗」：
 
-- 直式／橫式都是 12 個等寬格：9 候選、Emoji、`ㄅ／英`、`半／全`，沒有 ▲／▼。
+- 直式／橫式的底部單排為 12 個等寬格：9 候選、Emoji、語言鍵與「▼」。
+  點語言鍵開啟第二層四鍵面板，可切換「繁／簡」、「好／ㄅ／倉／簡／英」、「半／全」及進入「設定」。
+  從設定返回同一輸入欄位後可繼續輸入。好打注音雙排也使用同一四鍵面板，浮動候選模式另測。
 - 空候選格仍固定顯示 1–9 小角標；模式格只有 `ㄅ／英`，不可出現第三個「數」。
 - 一般候選第一項使用設定的候選底色；四種顏色切換後立即更新，空候選格不應誤上底色。
 - `1–9` 選一般候選，`Shift+1–9` 選關聯詞，`Page Up/Down` 與空白循環翻頁。
 - 好打注音以完整 19 音節句「請假要去哪裡玩呢去海邊因為那裡有比基尼」實測：第十音節仍保留前十字，第十一音節送出完整「請假」，直到第十九音節已送出與可編輯尾段合起來仍是全文，無漏字或重複字。剩餘最多十個音節仍可移動組字游標與改選；模型缺字時 Esc 只取消當前讀音，不清掉原句。觸控鍵盤仍在第十音節擠出，不調整其九格已完成音節界線。
 - 好打注音實體 Shift 大寫字母直接輸入 ASCII；已有完整組字時先送出組字，讀音未完成時仍保留讀音。
-- 點擊語言與全半形格可切換；Emoji 在沒有候選時仍可點。
+- 語言與全半形從四鍵面板切換；快捷鍵保留。Emoji 在沒有候選時仍可點。
 - `Ctrl+Space` 切注音／英文；`Ctrl+0`、`Ctrl+1` 開符號；`Ctrl+,`、`Ctrl+.` 送全型逗句號。
 - 所有 shortcut 的 keydown/keyup/長按不重複或漏字。AVD console 無法忠實產生的 modifier 組合，
   必須另以真實 USB／藍牙鍵盤驗收，不能用 `adb shell input keycombination` 冒充通過。
 
 ### J. 全形／半形
 
-- 點候選列的 `半／全` 及實體 `Shift+Space` 都能切換，且保留目前 reading／候選。
+- 點四鍵面板的 `半／全` 及實體 `Shift+Space` 都能切換，且保留目前 reading／候選。
 - 全形模式依序驗證 `Ａｚ０９！～　`；切回半形後同鍵輸出 ASCII。
 - 中文與非 ASCII 不轉換；空白 repeat 不得在切換全形時漏進 editor。
 - 全半形只影響實體鍵盤，不改觸控鍵盤輸出。
@@ -236,7 +307,7 @@ App 若錯報或不報 `inputType`，確認安全退回一般文字，不 crash�
 ### L. 詞庫切換、關聯詞與穩定性
 
 - 初次安裝為「僅小麥注音」；驗證「全部啟用」、「僅小麥注音」、「全部關閉」及任選多詞庫。
-- 已啟用數量與 30 個 checkbox 一致；重開設定頁及重新顯示鍵盤後仍保持。
+- App 獨立詞庫頁的已啟用數量與當前打包的詞庫清單一致，不寫死詞庫數；重開頁面及重新顯示鍵盤後仍保持。
 - 確定單一中文字才顯示關聯詞尾；選取只接上詞尾。輸入下一個注音會關閉關聯詞且不偷送第一項。
 - 全部關閉時沒有關聯詞；多詞庫混合依設定中的 source 順序排序、跨庫重複只留第一筆。
 - 每台 cold boot 都分別以「全部啟用」及「全部關閉」記錄從欄位取得焦點到虛擬鍵盤完整
@@ -247,11 +318,19 @@ App 若錯報或不報 `inputType`，確認安全退回一般文字，不 crash�
 - 連續切換欄位、App、方向、模式、詞庫與浮窗至少 10 次，不能 crash、ANR、黑屏、候選消失或
   SharedPreferences 狀態損壞。
 
+### M. 搜尋後續打與連續空白換字
+
+- 完整規格固定引用 [MOBILE-WEB-01](MOBILE_LOCAL_SMART_COMPOSITION.md#完整驗收項目-mobile-web-01搜尋後續打與連續空白換字)：先搜尋「高鐵南港 自由」，從結果頁補打「座␠␠票價」，保持未確認並選「座 → 作 → 座」。␠ 各代表一個空白。
+- Chrome 手機／要求桌面網站、虛擬好打／實體雙排分別驗證，省略聲調開啟；同流程再做一個空白對照。實體雙排關閉浮動候選窗。
+- 每一步的已送出前文、兩個空白、票價、候選目標、宿主值與鍵盤組字一致；重複改字、確認、再次搜尋不多刪、不重複，也不能因空白不同而清掉組字或讓改字失效。
+- 記錄原始 Unicode、選取範圍、截圖、真正搜尋動作及瀏覽器版本／模式。Native EditText、記憶體 IC 與可控網頁只作定位證據，不能替代真正 Google 完整流程。
+- 此案例目前只有 iOS 重現，Android 尚待同條件實測。完整發布驗收仍須執行；網站不可用或步驟未完成記為未完成，不能推定無問題。日常純文件及其他無關修改不因此重跑完整裝置矩陣。
+
 ## 測試紀錄模板
 
 每輪複製下表到 issue、commit note 或測試紀錄，附上失敗截圖／log 路徑：
 
-| 日期 | commit | APK SHA-256 | API/AVD | A–L | crash/ANR | 證據／備註 |
+| 日期 | commit | APK SHA-256 | API/AVD | A–M | crash/ANR | 證據／備註 |
 |---|---|---|---|---|---|---|
 | YYYY-MM-DD | `<sha>` | `<sha256>` | 26 / Medium_Phone | PASS/FAIL | PASS/FAIL |  |
 | YYYY-MM-DD | `<sha>` | `<sha256>` | 28 / Medium_Phone_2 | PASS/FAIL | PASS/FAIL |  |

@@ -2,6 +2,7 @@
 // Standalone Rust package/FE contracts; no installed IMK or preference domain.
 #import <Foundation/Foundation.h>
 #include "GuanyinmaMacAdapter.h"
+#include "../../../Shared/KeypadCandidateSelection.h"
 #include "PVBasicKeyValueMapImpl.h"
 #include "PVCandidate.h"
 #include "PVLoaderService.h"
@@ -154,6 +155,46 @@ static void testFailure(const fs::path& model, const fs::path& root) {
     h.loader.resetState(); h.install(module.get()); h.type("su3cl3"); h.press(OVKeyCode::Return);
     require(h.committed == "你好" && h.loader.notifyMessage().empty(), "corrected configuration creates a Rust session without fallback state");
 }
+static void testSmartToneOmissionPreference(const fs::path& model, const fs::path& root) {
+    Harness h;
+    std::unique_ptr<OVModulePackage> package(GuanyinmaCreateModulePackage(model.u8string(),
+        (root / "omit-tone-users.db").u8string()));
+    PVBasicKeyValueMapImpl values;
+    OVKeyValueMap config(&values);
+    auto module = input(package.get(), 1, h, &config);
+    h.install(module.get());
+
+    h.type("su");
+    require(!h.reading.isEmpty() && h.composing.isEmpty(), "missing omission setting preserves ordinary phonetic input");
+    config.setKeyBoolValue("OmitTone", true);
+    module->loadConfig(&config, &h.loader);
+    h.type("3");
+    h.press(OVKeyCode::Return);
+    require(h.committed == "你", "loading the setting preserves the in-progress reading");
+
+    h.type("sucl");
+    h.press(OVKeyCode::Return);
+    require(h.committed == "你你好", "the existing context picks up the saved omission setting");
+    h.type("su3cl3");
+    h.press(OVKeyCode::Return);
+    require(h.committed == "你你好你好", "explicit tones still work with native omission enabled");
+
+    config.setKeyBoolValue("ShowCandidateListWithSpace", false);
+    module->loadConfig(&config, &h.loader);
+    h.type("ejo2u/u.cp2jia8");
+    h.press(OVKeyCode::Space);
+    require(h.committed == "你你好你好", "Space keeps the phrase composing without an early host commit");
+    h.press(OVKeyCode::Space);
+    h.press(OVKeyCode::Return);
+    require(h.committed.size() >= 2 && h.committed.back() == ' '
+            && h.committed[h.committed.size() - 2] != ' ',
+            "Space specifies the last first tone, then inserts exactly one literal blank");
+
+    config.setKeyBoolValue("OmitTone", false);
+    module->loadConfig(&config, &h.loader);
+    h.type("su");
+    require(!h.reading.isEmpty() && h.composing.isEmpty(), "disabling omission restores ordinary phonetic input");
+}
 static void testPendingHostCommit(const fs::path& model, const fs::path& root) {
     Harness h;
     std::unique_ptr<OVModulePackage> package(GuanyinmaCreateModulePackage(model.u8string(),
@@ -176,12 +217,31 @@ static void testPendingHostCommit(const fs::path& model, const fs::path& root) {
     h.loader.resetState(); h.press(OVKeyCode::Esc);
     require(!h.loader.shouldBeep(), "rejected preference generation is reported once");
 }
+static void testKeypadSelectionPolicy() {
+    using namespace KeyKey;
+    for (char digit = '1'; digit <= '9'; ++digit) {
+        for (auto method : {KeypadSelectionMethod::Traditional, KeypadSelectionMethod::Cangjie, KeypadSelectionMethod::Simplex}) {
+            require(KeypadCandidateIndex(true, method, "asdfghjk", std::nullopt, digit) == digit - '1', "Mac candidate selection uses unknown lock state");
+            require(KeypadCandidateIndex(false, method, "12345678", true, digit) == -1, "All methods require opt-in");
+            require(KeypadCandidateIndex(true, method, "12345678", false, digit) == -1, "All methods require available Num Lock on");
+        }
+        require(KeypadCandidateIndex(true, KeypadSelectionMethod::Smart, "12345678", true, digit) == (digit <= '8' ? digit - '1' : -1), "Smart numeric selection has eight positions");
+        require(KeypadCandidateIndex(true, KeypadSelectionMethod::Smart, "12345678", false, digit) == -1, "Known Num Lock off preserves keypad behavior");
+        for (auto keys : {"asdfghjk", "asdfzxcv", "123456789"})
+            require(KeypadCandidateIndex(true, KeypadSelectionMethod::Smart, keys, std::nullopt, digit) == -1, "Non-numeric-eight bindings preserve keypad behavior");
+        require(KeypadCandidateIndex(false, KeypadSelectionMethod::Traditional, "", true, digit) == -1, "Keypad selection requires opt-in");
+        require(KeypadCandidateIndex(true, KeypadSelectionMethod::Other, "12345678", true, digit) == -1, "Other input methods retain keypad behavior");
+    }
+    require(KeypadCandidateIndex(true, KeypadSelectionMethod::Traditional, "", std::nullopt, '0') == -1, "Keypad zero is never candidate selection");
+}
 int main(int argc, char** argv) {
     @autoreleasepool {
         try {
             if (argc != 3) throw std::runtime_error("expected model and scratch paths");
+            testKeypadSelectionPolicy();
             testPackage(argv[1], argv[2]);
             testFailure(argv[1], argv[2]);
+            testSmartToneOmissionPreference(argv[1], argv[2]);
             testPendingHostCommit(argv[1], argv[2]);
             std::cout << "Guanyinma macOS package: " << checks << " checks passed.\n";
             return 0;

@@ -117,6 +117,7 @@ final class BopomofoKeyboardView extends View {
     private InputEngine.InputMode inputMode = InputEngine.InputMode.BOPOMOFO;
     private BopomofoKeyboardLayout keyboardLayout = BopomofoKeyboardLayout.STANDARD;
     private boolean shifted;
+    private boolean numericPage, computerNumericPage = true;
     private boolean temporaryEnglish;
     private boolean hardwareFullWidth;
     private KeyboardEdgeGeometry measuredEdges = new KeyboardEdgeGeometry(0, 0);
@@ -417,7 +418,12 @@ final class BopomofoKeyboardView extends View {
         if (systemBottomInset == bottom) return;
         systemBottomInset = bottom;
         if (isTouchMode()) {
+            // Invalidate this view and its ancestors immediately. Insets can
+            // also arrive inside a traversal before isInLayout() becomes true;
+            // remeasure the attached window in the next traversal so its old
+            // allocated height is not mistaken for a new upstream limit.
             requestLayout();
+            if (isAttachedToWindow()) post(this::requestLayout);
             invalidate();
         }
     }
@@ -492,6 +498,13 @@ final class BopomofoKeyboardView extends View {
         drawKeyPreview(canvas);
     }
 
+    void setNumericKeypad(boolean visible, boolean computer) {
+        if (numericPage == visible && computerNumericPage == computer) return;
+        numericPage = visible;
+        computerNumericPage = computer;
+        invalidate();
+    }
+
     private void drawPortrait(Canvas canvas) {
         drawTouchKeyboard(canvas, false);
     }
@@ -515,7 +528,9 @@ final class BopomofoKeyboardView extends View {
         float rowHeight = (contentHeight - top) / (layout.rows(plane, shifted).size() + 1);
         updateTouchGeometry(orientation, plane);
         updateTouchKeyTextSize(rowHeight);
-        for (var key : touchKeys) {
+        var displayedKeys = numericPage && inputMode == InputEngine.InputMode.NUMBER
+                ? numericTouchKeys() : touchKeys;
+        for (var key : displayedKeys) {
             RectF bounds = new RectF(key.left() * getWidth() + dp(2),
                     top + key.top() * (contentHeight - top) + dp(2),
                     key.right() * getWidth() - dp(2),
@@ -528,6 +543,23 @@ final class BopomofoKeyboardView extends View {
             hits.add(new Hit(new RectF(overlay), HitKind.CANDIDATE_BLOCK, "", -1));
             drawCandidateStrip(canvas, overlay);
         }
+    }
+
+    // Leave the legacy geometry, reference font slot, bottom row and system key intact.
+    private List<KeyboardLayoutGeometry.Key> numericTouchKeys() {
+        var system = touchKeys.stream().filter(k -> k.top() > .59f && k.top() < .61f
+                && (k.action().equals("SHIFT") || k.action().equals("BACKSPACE"))).findFirst().orElseThrow();
+        var result = new ArrayList<KeyboardLayoutGeometry.Key>();
+        float widthDp = getWidth() / getResources().getDisplayMetrics().density;
+        var numeric = layoutProfile.split
+                ? NumericKeypad.splitKeys(1, .8f, 0, computerNumericPage, shifted,
+                    KeyboardLayoutGeometry.centreGapDp(widthDp) / widthDp)
+                : NumericKeypad.keys(1, .8f, 0, computerNumericPage, shifted, system.left());
+        for (var key : numeric)
+            result.add(new KeyboardLayoutGeometry.Key(key.action(), key.left(), key.top(), key.right(), key.bottom()));
+        result.add(system);
+        touchKeys.stream().filter(k -> k.top() >= .79f).forEach(result::add);
+        return result;
     }
 
     private void updateTouchGeometry(KeyboardLayoutProfile.Orientation orientation,
@@ -573,6 +605,36 @@ final class BopomofoKeyboardView extends View {
         } else {
             drawSmartCellStrip(canvas, area, cellCount);
         }
+        if (chineseInputMethod == ChineseInputMethod.SMART && inputMode == InputEngine.InputMode.BOPOMOFO
+                && reading.isEmpty() && !phoneticPending && smartCells.isEmpty()
+                && smartEditableCount == 0 && candidates.isEmpty() && !associatedPhrasesVisible) {
+            // Keep the original last three support cells and all key geometry.
+            RectF messageArea = new RectF(area);
+            int messageCells = cellCount - 3;
+            if (layoutProfile.split) {
+                var slots = splitStripSlots(cellCount + 1, area);
+                messageArea.right = stripSlotBounds(area, slots.get(messageCells - 1)).right;
+            } else {
+                messageArea.right = area.left + area.width() * messageCells / cellCount;
+            }
+            if (keyboardLayout == BopomofoKeyboardLayout.STANDARD) {
+                int firstCell = (messageCells - 2) / 2;
+                for (int index = 0; index < 2; index++) {
+                    int slot = firstCell + index;
+                    RectF cell;
+                    if (layoutProfile.split) {
+                        cell = stripSlotBounds(area, splitStripSlots(cellCount + 1, area).get(slot));
+                    } else {
+                        float width = area.width() / cellCount;
+                        cell = new RectF(area.left + slot * width, area.top,
+                                area.left + (slot + 1) * width, area.bottom);
+                    }
+                    drawStripMessage(canvas, cell, index == 0 ? "標準" : "注音", false);
+                }
+            } else {
+                drawStripMessage(canvas, messageArea, bopomofoLayoutName(), false);
+            }
+        }
     }
 
     private void drawSmartCellStrip(Canvas canvas, RectF area, int cellCount) {
@@ -593,20 +655,23 @@ final class BopomofoKeyboardView extends View {
             drawSupportPromptWord(canvas, cell, index - (cellCount - 3));
             return;
         }
-        if (index >= smartCells.size()) return;
-        String value = smartCells.get(index);
+        boolean pendingCell = index == smartCells.size() && !reading.isEmpty();
+        if (index >= smartCells.size() && !pendingCell) return;
+        String value = pendingCell ? reading : smartCells.get(index);
         textPaint.setTextSize(mode == Mode.LANDSCAPE ? dp(12) : dp(18));
         textPaint.setFakeBoldText(index < smartEditableCount);
         boolean splitTouch = isTouchMode() && layoutProfile.split;
-        if (isTouchMode() && (!fontSize.showsHints() || splitTouch)) {
+        boolean fittedTouchText = isTouchMode() && (!fontSize.showsHints() || splitTouch);
+        if (fittedTouchText) {
             fitStripText(textPaint, value, cell, textPaint.getTextSize());
         }
         float availableWidth = Math.max(1, cell.width() - dp(4));
         float measuredWidth = textPaint.measureText(value);
         if (measuredWidth > availableWidth) {
             float fittedSize = textPaint.getTextSize() * availableWidth / measuredWidth;
-            // Split touch cells and hardware reading tails must fit their own slot.
-            textPaint.setTextSize(usesHardwareSmartTwoRows() || splitTouch
+            // A touch label already fitted to its cell must never grow back to the
+            // normal minimum size when older font metrics round its width up.
+            textPaint.setTextSize(fittedTouchText || usesHardwareSmartTwoRows() || splitTouch
                     ? fittedSize : Math.max(dp(8), fittedSize));
         }
         canvas.drawText(value, cell.centerX(), textBaseline(cell, textPaint), textPaint);
@@ -837,7 +902,8 @@ final class BopomofoKeyboardView extends View {
             hintPaint.setColor(candidateHighlightTextColor);
             textPaint.setColor(candidateHighlightTextColor);
         }
-        String number = Integer.toString(index + 1);
+        String number = !isTouchMode() && index < hardwareCandidateSelectionKeys.length()
+                ? String.valueOf(hardwareCandidateSelectionKeys.charAt(index)) : Integer.toString(index + 1);
         hintPaint.setTextAlign(Paint.Align.LEFT);
         hintPaint.setTextSize(mode == Mode.LANDSCAPE ? dp(7) : dp(10));
         canvas.drawText(number, bounds.left + dp(5),
@@ -1036,7 +1102,8 @@ final class BopomofoKeyboardView extends View {
                 || (inputMode == InputEngine.InputMode.BOPOMOFO && !special));
         if (isTouchMode()) {
             float fittedSize = fittedKeyTextSize(labelBounds, label, dp(4));
-            boolean control = isSpecialKey(key) && !List.of("SPACE", "，", "。", "、", "？", "SYMBOL", "SETTINGS").contains(key);
+            boolean control = special && !KeyboardLayoutGeometry.isSplitNumberPunctuation(key)
+                    && !List.of("SPACE", "，", "。", "、", "？", "SYMBOL", "SETTINGS").contains(key);
             textPaint.setTextSize(control ? Math.min(touchKeyTextSize, fittedSize) : touchKeyTextSize);
         }
         if (isTouchMode() && layoutProfile.split && special) {
@@ -1270,11 +1337,20 @@ final class BopomofoKeyboardView extends View {
     }
 
     private boolean isSpecialKey(String key) {
+        if (KeyboardLayoutGeometry.isSplitNumberPunctuation(key)) return true;
         return switch (key) {
             case "SHIFT", "BACKSPACE", "ENTER", "SPACE", "SYMBOL", "SETTINGS", "EMOJI",
                     "MODE", "GLOBE", "DISMISS", "CLOSE_CANDIDATES", "，", "。", "、", "？" -> true;
             default -> false;
         };
+    }
+
+    private String hardwareCandidateSelectionKeys = "123456789";
+    void setHardwareCandidateSelectionKeys(String value) {
+        if (!value.equals(hardwareCandidateSelectionKeys)) {
+            hardwareCandidateSelectionKeys = value;
+            invalidate();
+        }
     }
 
     @Override
@@ -1423,9 +1499,11 @@ final class BopomofoKeyboardView extends View {
     }
 
     private String previewLabel(String key) {
-        if (key == null || key.length() != 1) return "";
+        if (key == null) return "";
+        String text = KeyboardLayoutGeometry.keyText(key);
+        if (text.length() != 1 && !text.equals("...")) return "";
         String symbol = bopomofoSymbol(key);
-        return !symbol.isEmpty() && !temporaryEnglish ? symbol : key;
+        return !symbol.isEmpty() && !temporaryEnglish ? symbol : text;
     }
 
     private String keyLabel(String key) {
@@ -1433,15 +1511,16 @@ final class BopomofoKeyboardView extends View {
             case "MODE" -> fieldPolicy.modeCaption(inputMode).replace("ㄅ", chineseModeSymbol());
             case "SHIFT" -> shifted ? "⇧" : "⇧";
             case "BACKSPACE" -> "⌫";
-            case "SPACE" -> usesPinyin() && inputMode == InputEngine.InputMode.BOPOMOFO
+            case "SPACE" -> inputMode == InputEngine.InputMode.BOPOMOFO
+                    && (usesPinyin() || chineseInputMethod == ChineseInputMethod.SMART && touchPhoneticGrid)
                     && (phoneticPending ? phoneticSpaceFirstTone
-                            : !reading.isEmpty() && candidates.isEmpty()) ? "一聲" : "空白";
+                            : usesPinyin() && !reading.isEmpty() && candidates.isEmpty()) ? "一聲" : "空白";
             case "SYMBOL" -> "符";
             case "SETTINGS" -> "設";
             case "EMOJI" -> "☺";
             case "GLOBE" -> "🌐";
             case "DISMISS" -> "▼";
-            default -> key;
+            default -> KeyboardLayoutGeometry.keyText(key);
         };
     }
 

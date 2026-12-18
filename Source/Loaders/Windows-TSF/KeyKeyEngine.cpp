@@ -1,4 +1,5 @@
 #include "KeyKeyEngine.h"
+#include "../../Shared/KeypadCandidateSelection.h"
 
 #include <mutex>
 #include <algorithm>
@@ -192,9 +193,23 @@ public:
         m_sandwich->prepareShortcutContexts();
     }
     void invalidate() override {} // This sandwich lives until its service's barrier.
+    bool setHostCursor(const std::wstring& text, size_t cursor) {
+        if (!m_sandwich || m_sandwich->inputMethods.empty()) return false;
+        const bool changed = SetGuanyinmaWindowsHostCursor(m_sandwich->inputMethods.front(),
+            text, cursor, m_readingText, m_composingText, m_candidateService, m_loader->loaderService());
+        if (changed) m_focusedContext = nullptr; // set_cursor retires the old candidate owner.
+        return changed;
+    }
     void activate() override {
         m_candidateService->resetAll();
         m_sandwich->startAllContexts(m_loader->loaderService()); m_focusedContext=nullptr;
+    }
+    bool prepareSuspension() {
+        if (!m_sandwich || m_sandwich->inputMethods.empty() ||
+            !PrepareGuanyinmaWindowsResume(m_sandwich->inputMethods.front(),m_readingText,
+                m_composingText,m_candidateService,m_loader->loaderService())) return false;
+        m_focusedContext=nullptr;
+        return true;
     }
     void deactivate() override {
         m_sandwich->stopAllContexts(m_loader->loaderService());
@@ -278,6 +293,9 @@ public:
     }
 
     PVLoaderService* service() const { return service_.get(); }
+    bool keypadSelectionEnabled() const {
+        return loader_ && loader_->configKeyValueMap().stringValueForKey("UseKeypadForCandidateSelection") == "true";
+    }
     std::string moduleRevision(const std::string& method) const {
         if (!policy_) return {};
         std::string result;
@@ -445,10 +463,14 @@ char PrintableAsciiFromVirtualKey(const KeyEvent& event) {
 }
 
 PVKeyImpl MakeKey(KeyEvent event) {
+    const auto settings = LoadFrontendSettings();
+    const bool shiftFollowsCaps = settings.ignoreCapsLockInChinese && settings.shiftFollowsCapsLock &&
+        event.shift && !event.control && !event.alt;
+    const bool capsLocked = event.capsLock;
     // This adapter handles Chinese input; TextService routes English text
     // separately. Normalize both the legacy modifier and key-position case,
     // leaving the actual Windows Caps Lock state and Shift behavior intact.
-    if (LoadFrontendSettings().ignoreCapsLockInChinese) event.capsLock = false;
+    if (settings.ignoreCapsLockInChinese) event.capsLock = false;
     const unsigned int modifiers = Modifiers(event);
     unsigned int keyCode = SpecialKeyCode(event.virtualKey);
     // Chinese physical key positions follow Shift; Caps Lock remains a modifier
@@ -471,6 +493,8 @@ PVKeyImpl MakeKey(KeyEvent event) {
         keyCode = event.virtualKey >= 'A' && event.virtualKey <= 'Z'
             ? 'a' + event.virtualKey - 'A' : static_cast<unsigned char>(character);
         received.assign(1, static_cast<char>(keyCode));
+        if (shiftFollowsCaps && capsLocked && event.virtualKey >= 'A' && event.virtualKey <= 'Z')
+            received.assign(1, static_cast<char>(event.virtualKey));
     } else if (!event.text.empty() && event.text.size() == 1 &&
                event.text.front() >= 32 && event.text.front() < 127) {
         keyCode = static_cast<unsigned char>(event.text.front());
@@ -558,7 +582,15 @@ std::string ObservedInputMethod() {
 }
 std::string EngineSettingsSignature(const std::string& method) {
     std::lock_guard<std::recursive_mutex> lock(g_runtimeMutex);
-    return Runtime().moduleRevision(method);
+    auto result = Runtime().moduleRevision(method);
+    if (method == kSmartInputMethod) {
+        const auto settings = LoadFrontendSettings();
+        // The effective Shift override is loader policy; rebuild only at the
+        // existing safe session boundary when that policy changes.
+        result += settings.ignoreCapsLockInChinese && settings.shiftFollowsCapsLock
+            ? "\nShiftFollowsCapsLock=true" : "\nShiftFollowsCapsLock=false";
+    }
+    return result;
 }
 void BeginOrderedEngineInput() {
     std::lock_guard<std::recursive_mutex> lock(g_runtimeMutex); Runtime().beginOrdered();
@@ -706,6 +738,32 @@ EngineResult KeyKeyEngineSession::handleKey(const KeyEvent& event) {
         inputMethod_ = selectedMethod;
         settingsSignature_ = EngineSettingsSignature(inputMethod_);
     }
+    if (!event.control && !event.alt && !event.shift &&
+        event.virtualKey >= VK_NUMPAD1 && event.virtualKey <= VK_NUMPAD9) {
+        auto* panel = dynamic_cast<PVOneDimensionalCandidatePanel*>(context_->candidateService()->lastUsedPanel());
+        std::string keys;
+        if (panel) for (size_t i = 0; i < 32; ++i) {
+            const auto text = panel->candidateKeyAtIndex(i).receivedString();
+            if (text.size() != 1) break;
+            keys += text;
+        }
+        const auto method = inputMethod_ == kTraditionalInputMethod ? KeypadSelectionMethod::Traditional
+            : inputMethod_ == "Generic-cj-cin" ? KeypadSelectionMethod::Cangjie
+            : inputMethod_ == "Generic-simplex-cin" ? KeypadSelectionMethod::Simplex
+            : inputMethod_ == kSmartInputMethod ? KeypadSelectionMethod::Smart : KeypadSelectionMethod::Other;
+        const int index = KeypadCandidateIndex(Runtime().keypadSelectionEnabled(), method, keys,
+            event.numLock, static_cast<char>('1' + event.virtualKey - VK_NUMPAD1));
+        if (index >= 0 && panel && panel->isVisible() && panel->isInControl() &&
+            static_cast<size_t>(index) < panel->currentPageCandidateCount()) {
+            OVKey selection(panel->candidateKeyAtIndex(index));
+            Runtime().service()->resetState();
+            result.handled = context_->handleKeyEvent(&selection);
+            result.beep = Runtime().service()->shouldBeep();
+            Snapshot(context_, result);
+            result.committedText = previousComposition + result.committedText;
+            return result;
+        }
+    }
     // Numpad text must not enter Bopomofo or candidate-selection handling.
     // Commit exactly the visible composition (including unfinished readings)
     // before the number, matching the frontend's mode-switch preservation.
@@ -729,6 +787,22 @@ EngineResult KeyKeyEngineSession::handleKey(const KeyEvent& event) {
     Snapshot(context_, result);
     result.committedText = previousComposition + result.committedText;
     return result;
+}
+
+bool KeyKeyEngineSession::setHostCursor(const std::wstring& text, size_t cursor) {
+    if (!context_) return false;
+    std::lock_guard<std::recursive_mutex> lock(g_runtimeMutex);
+    return static_cast<OrderedLoaderContext*>(context_)->setHostCursor(text, cursor);
+}
+
+bool KeyKeyEngineSession::prepareSuspension(EngineResult& view) {
+    if (!context_ || inputMethod_!="SmartMandarin") return false;
+    std::lock_guard<std::recursive_mutex> lock(g_runtimeMutex);
+    if (!static_cast<OrderedLoaderContext*>(context_)->prepareSuspension()) return false;
+    PVCombinedUTF16TextBuffer combined(*context_->composingText(),*context_->readingText());
+    view.compositionText=combined.wideComposedText();
+    view.compositionCursor=static_cast<LONG>(combined.wideCursorPosition());
+    return !view.compositionText.empty();
 }
 
 void KeyKeyEngineSession::reset() {

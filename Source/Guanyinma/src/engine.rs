@@ -14,9 +14,10 @@ use crate::database::{DatabaseError, ModelDatabase, Table, Unigram};
 use crate::learning::LearningOptions;
 use crate::phonetic_suggestions::{
     character_choices, exact_toned_syllable, phonetic_display, suggestions,
-    suggestions_with_choices, PhoneticChoice, PhoneticChunk, PhoneticSuggestion, PhoneticSyllable,
+    suggestions_with_choices, syllable_queries, PhoneticChoice, PhoneticChunk, PhoneticSuggestion,
+    PhoneticSyllable,
 };
-use crate::smart::{MarkedPhrase, SmartOptions, SmartState};
+use crate::smart::{MarkedPhrase, PhoneticWordInput, SmartOptions, SmartState};
 use crate::table::{self, PunctuationStyle, TableQueryOptions, TableWildcards};
 use crate::user_archive::UserArchive;
 use crate::user_store::{SaveOutcome, UserChange, UserSnapshot, UserStore};
@@ -518,6 +519,9 @@ pub struct SessionSnapshot {
     pub phonetic_space_first_tone: bool,
     /// Provisional cells following the completed segments. Never host text.
     pub phonetic_grid: Vec<String>,
+    /// Original per-cell display readings, including an unfinished trailing cell.
+    /// Model-inferred tones are never substituted for untoned source keys.
+    pub local_readings: Vec<String>,
     /// Selected cell index across completed and provisional cells.
     pub phonetic_grid_candidate_target: Option<usize>,
     pub displayed_candidates: Vec<String>,
@@ -788,7 +792,8 @@ impl InputSession {
                 && !old_view.candidates.is_empty()
                 && self.state.smart.candidates().is_empty()
             {
-                self.state.smart.open_candidates(
+                self.state.smart.open_phonetic_candidates(
+                    &self.database,
                     None,
                     &self.config.smart,
                     &mut Effects::default(),
@@ -986,7 +991,7 @@ impl InputSession {
                 Vec::new()
             },
             reading: if self.touch_phonetic_pending() {
-                self.touch_phonetic_display()
+                self.pending_phonetic_text(true)
             } else if self.config.method == InputMethod::Smart {
                 self.state.smart.reading()
             } else {
@@ -1009,7 +1014,11 @@ impl InputSession {
                 self.state.code.clone()
             },
             cursor: if self.touch_phonetic_pending() {
-                if self.touch_phonetic_grid_enabled() {
+                if self.desktop_phonetics_enabled() {
+                    self.state
+                        .smart
+                        .cursor_with_reading(&self.pending_phonetic_text(true))
+                } else if self.phonetic_grid_enabled() {
                     self.state.display.chars().count()
                 } else {
                     self.state
@@ -1023,15 +1032,20 @@ impl InputSession {
             },
             cursor_unit: "unicode_scalar",
             candidates: self.state.candidates.clone(),
-            phonetic_suggestions: !self.touch_phonetic_grid_enabled()
+            phonetic_suggestions: !self.phonetic_grid_enabled()
                 && !self.state.touch_phonetic.suggestions.is_empty(),
             phonetic_pending: self.touch_phonetic_pending(),
-            phonetic_space_first_tone: self.touch_first_tone_query().is_some(),
+            phonetic_space_first_tone: if self.uses_touch_space_insertion() {
+                self.pending_space_is_first_tone().unwrap_or(false)
+            } else {
+                self.touch_first_tone_query().is_some()
+            },
             phonetic_grid: self
                 .touch_grid_syllables()
                 .into_iter()
                 .map(|syllable| syllable.text)
                 .collect(),
+            local_readings: self.local_readings(),
             phonetic_grid_candidate_target: self.state.touch_phonetic.grid.target,
             displayed_candidates: displayed,
             page: self.state.page,
@@ -1064,7 +1078,7 @@ impl InputSession {
     fn clear_candidates(&mut self) {
         self.state.table_exact.clear();
         self.state.smart.cancel_candidates();
-        if !self.touch_phonetic_grid_enabled() {
+        if !self.phonetic_grid_enabled() {
             self.state.touch_phonetic.suggestions.clear();
         }
         self.state.touch_phonetic.grid.target = None;
@@ -1101,7 +1115,7 @@ impl InputSession {
     fn finish(&mut self, effects: &mut Effects) {
         if self.config.method == InputMethod::Smart {
             if self.touch_phonetic_pending() {
-                if self.touch_phonetic_grid_enabled() {
+                if self.phonetic_grid_enabled() {
                     self.finish_touch_grid(true, effects);
                     return;
                 }
@@ -1169,7 +1183,7 @@ impl InputSession {
                     .iter()
                     .map(|choice| choice.text.clone())
                     .collect()
-            } else if self.touch_phonetic_pending() && !self.touch_phonetic_grid_enabled() {
+            } else if self.touch_phonetic_pending() && !self.phonetic_grid_enabled() {
                 self.state
                     .touch_phonetic
                     .suggestions
@@ -1216,12 +1230,15 @@ impl InputSession {
         if self.state.touch_phonetic.grid.target.is_some() {
             return self.select_touch_grid_candidate(index);
         }
-        if !self.touch_phonetic_grid_enabled() && !self.state.touch_phonetic.suggestions.is_empty()
-        {
+        if !self.phonetic_grid_enabled() && !self.state.touch_phonetic.suggestions.is_empty() {
             return self.select_touch_suggestion(index, true, effects);
         }
         if self.config.method == InputMethod::Smart {
-            self.state.smart.select(index, &self.config.smart)?;
+            self.state.smart.select_phonetic_candidate(
+                &self.database,
+                index,
+                &self.config.smart,
+            )?;
             self.clear_candidates();
             return Ok(());
         }
@@ -1358,11 +1375,17 @@ impl InputSession {
             InputOperation::SetBehaviors { behaviors } => self.config.behaviors = behaviors,
             InputOperation::SetSmartOptions { options } => {
                 options.validate()?;
+                if self.desktop_phonetics_enabled()
+                    && !options.omit_tone
+                    && self.touch_phonetic_pending()
+                {
+                    self.finish(effects);
+                }
                 self.state.smart.set_options(&options);
                 self.config.smart = options;
                 if self.config.method == InputMethod::Smart {
                     self.clear_candidates();
-                    if self.touch_phonetic_grid_enabled() && self.touch_phonetic_pending() {
+                    if self.phonetic_grid_enabled() && self.touch_phonetic_pending() {
                         self.update_touch_phonetic(effects)?;
                     }
                 }
@@ -1373,7 +1396,11 @@ impl InputSession {
                         "open_candidates requires Smart Mandarin".into(),
                     ));
                 }
-                if self.touch_phonetic_grid_enabled() {
+                if self.desktop_phonetics_enabled() {
+                    if !self.resolve_desktop_phonetics(effects)? {
+                        return Ok(());
+                    }
+                } else if self.phonetic_grid_enabled() {
                     return self.open_touch_grid_candidates(index, effects);
                 }
                 if index >= self.state.smart.completed_readings().len() {
@@ -1385,9 +1412,12 @@ impl InputSession {
                     effects.beep = true;
                 } else {
                     self.clear_candidates();
-                    self.state
-                        .smart
-                        .open_candidates(Some(index), &self.config.smart, effects)?;
+                    self.state.smart.open_phonetic_candidates(
+                        &self.database,
+                        Some(index),
+                        &self.config.smart,
+                        effects,
+                    )?;
                 }
             }
             InputOperation::CloseCandidates => {
@@ -1562,7 +1592,7 @@ impl InputSession {
             } => {
                 if self.config.method == InputMethod::Smart {
                     if self.touch_phonetic_pending() {
-                        if self.touch_phonetic_grid_enabled() {
+                        if self.phonetic_grid_enabled() {
                             self.finish_touch_grid(complete_reading, effects);
                             return Ok(());
                         }
@@ -1611,9 +1641,25 @@ impl InputSession {
         phonetic_display(self.config.layout, &self.state.touch_phonetic.raw)
     }
 
+    fn pending_phonetic_text(&self, include_unmatched: bool) -> String {
+        if !self.desktop_phonetics_enabled() {
+            return self.touch_phonetic_display();
+        }
+        let preview = self.touch_grid_preview();
+        let mut text = preview.map_or_else(String::new, |choice| choice.text.clone());
+        if include_unmatched {
+            let matched = preview.map_or(0, |choice| choice.consumed);
+            text.push_str(&phonetic_display(
+                self.config.layout,
+                &self.state.touch_phonetic.raw[matched..],
+            ));
+        }
+        text
+    }
+
     fn touch_phonetic_visible_text(&self) -> String {
-        let reading = self.touch_phonetic_display();
-        if self.touch_phonetic_grid_enabled() {
+        let reading = self.pending_phonetic_text(true);
+        if self.phonetic_grid_enabled() && !self.desktop_phonetics_enabled() {
             self.state.smart.composition() + &reading
         } else {
             self.state.smart.visible_text_with_reading(&reading)
@@ -1638,11 +1684,19 @@ impl InputSession {
         )
     }
 
-    fn touch_phonetic_grid_enabled(&self) -> bool {
-        self.state.touch_phonetic.grid.enabled
-            && self.config.profile == BehaviorProfile::Touch
+    fn desktop_phonetics_enabled(&self) -> bool {
+        self.config.profile == BehaviorProfile::Desktop
             && self.config.method == InputMethod::Smart
+            && self.config.smart.omit_tone
             && !self.state.english
+    }
+
+    fn phonetic_grid_enabled(&self) -> bool {
+        self.config.method == InputMethod::Smart
+            && !self.state.english
+            && (self.desktop_phonetics_enabled()
+                || (self.config.profile == BehaviorProfile::Touch
+                    && self.state.touch_phonetic.grid.enabled))
     }
 
     fn touch_grid_limit(&self) -> usize {
@@ -1653,7 +1707,7 @@ impl InputSession {
     }
 
     fn touch_grid_preview(&self) -> Option<&PhoneticSuggestion> {
-        if !self.touch_phonetic_grid_enabled() {
+        if !self.phonetic_grid_enabled() {
             return None;
         }
         let pending = &self.state.touch_phonetic;
@@ -1675,7 +1729,60 @@ impl InputSession {
         cells
     }
 
+    fn local_readings(&self) -> Vec<String> {
+        if self.config.method != InputMethod::Smart
+            || self.config.profile != BehaviorProfile::Touch
+            || self.state.english
+        {
+            return Vec::new();
+        }
+        let mut readings: Vec<String> = self
+            .state
+            .smart
+            .completed_readings()
+            .iter()
+            .enumerate()
+            .map(|(index, query)| {
+                if let Some(Some(raw)) = self.state.smart.reading_sources().get(index) {
+                    phonetic_display(self.config.layout, raw.trim_end_matches(' '))
+                } else if query.len() == 2 {
+                    crate::reading_codec::decode_reading(query, &Default::default())
+                        .map_or_else(|_| String::new(), |decoded| decoded.reading)
+                } else {
+                    String::new()
+                }
+            })
+            .collect();
+        if self.phonetic_grid_enabled() && self.touch_phonetic_pending() {
+            let raw = &self.state.touch_phonetic.raw;
+            let syllables = self.touch_grid_syllables();
+            let consumed = syllables.last().map_or(0, |syllable| syllable.end);
+            readings.extend(syllables.iter().map(|syllable| {
+                phonetic_display(
+                    self.config.layout,
+                    raw[syllable.start..syllable.end].trim_end_matches(' '),
+                )
+            }));
+            if consumed < raw.len() {
+                readings.push(phonetic_display(self.config.layout, &raw[consumed..]));
+            }
+        } else if !self.state.smart.reading().is_empty() {
+            readings.push(self.state.smart.reading());
+        }
+        readings
+    }
+
     fn finish_touch_grid(&mut self, include_unmatched: bool, effects: &mut Effects) {
+        if self.desktop_phonetics_enabled() {
+            effects.commit.push_str(
+                &self
+                    .state
+                    .smart
+                    .visible_text_with_reading(&self.pending_phonetic_text(include_unmatched)),
+            );
+            self.clear_composition();
+            return;
+        }
         self.state.smart.finish(effects);
         let matched = if let Some(preview) = self.touch_grid_preview() {
             effects.commit.push_str(&preview.text);
@@ -1694,7 +1801,7 @@ impl InputSession {
 
     fn update_touch_suggestions(&mut self) -> Result<(), EngineError> {
         let pending = &self.state.touch_phonetic;
-        self.state.touch_phonetic.suggestions = if self.touch_phonetic_grid_enabled() {
+        self.state.touch_phonetic.suggestions = if self.phonetic_grid_enabled() {
             suggestions_with_choices(
                 self.config.layout,
                 &pending.raw,
@@ -1719,7 +1826,7 @@ impl InputSession {
 
     fn update_touch_phonetic(&mut self, effects: &mut Effects) -> Result<(), EngineError> {
         self.update_touch_suggestions()?;
-        if !self.touch_phonetic_grid_enabled() {
+        if !self.phonetic_grid_enabled() {
             return Ok(());
         }
         let limit = self.touch_grid_limit();
@@ -1733,6 +1840,9 @@ impl InputSession {
             let overflow = (completed + provisional).saturating_sub(limit);
             if overflow == 0 {
                 break;
+            }
+            if self.desktop_phonetics_enabled() && self.state.smart.reading_cursor() < completed {
+                return self.accept_touch_grid_prefix(effects);
             }
             let pending = &self.state.touch_phonetic;
             if self.config.layout == BopomofoLayout::HanyuPinyin
@@ -1781,7 +1891,8 @@ impl InputSession {
         let completed = self.state.smart.completed_readings().len();
         self.clear_candidates();
         if index < completed {
-            self.state.smart.open_single_character_candidates(
+            self.state.smart.open_touch_candidates(
+                &self.database,
                 index,
                 &self.config.smart,
                 effects,
@@ -1819,7 +1930,11 @@ impl InputSession {
             .target
             .expect("open grid target");
         if target < completed {
-            self.state.smart.select(index, &self.config.smart)?;
+            self.state.smart.select_phonetic_candidate(
+                &self.database,
+                index,
+                &self.config.smart,
+            )?;
             self.clear_candidates();
         } else {
             let mut preview = self
@@ -1870,17 +1985,22 @@ impl InputSession {
     }
 
     fn accept_touch_grid_prefix(&mut self, effects: &mut Effects) -> Result<(), EngineError> {
-        if !self.touch_phonetic_grid_enabled() {
+        if !self.phonetic_grid_enabled() {
             return Ok(());
         }
+        let is_desktop = self.desktop_phonetics_enabled();
         if let Some(preview) = self.state.touch_phonetic.grid.retained_preview.take() {
             let mut smart = self.state.smart.clone();
             let mut materialized = Effects::default();
-            match smart.choose_touch_words(
+            match smart.choose_phonetic_words(
                 &self.database,
-                &preview.chunks,
+                PhoneticWordInput {
+                    chunks: &preview.chunks,
+                    raw: Some(self.state.touch_phonetic.raw.as_str()),
+                },
                 &self.config.smart,
                 false,
+                !is_desktop,
                 &mut materialized,
             ) {
                 Ok(()) => {
@@ -1890,8 +2010,15 @@ impl InputSession {
                 Err(DatabaseError::InvalidData(_)) => {
                     // A neighboring character can belong only to its
                     // original dictionary word. Confirm the displayed prefix.
-                    self.state.smart.finish(effects);
-                    effects.commit.push_str(&preview.text);
+                    if is_desktop {
+                        effects
+                            .commit
+                            .push_str(&self.state.smart.visible_text_with_reading(&preview.text));
+                        self.state.smart.clear();
+                    } else {
+                        self.state.smart.finish(effects);
+                        effects.commit.push_str(&preview.text);
+                    }
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -1916,20 +2043,40 @@ impl InputSession {
             || !layout.is_reading_key(character)
             || !self.state.smart.touch_reading_keys().is_empty()
             || (!self.touch_phonetic_pending()
-                && !self.touch_phonetic_grid_enabled()
+                && !self.phonetic_grid_enabled()
                 && !self.state.candidates.is_empty())
         {
             return self.character(character, Modifiers::default(), effects);
         }
+        self.push_phonetic_key(character, effects)
+    }
+
+    fn push_phonetic_key(
+        &mut self,
+        character: char,
+        effects: &mut Effects,
+    ) -> Result<(), EngineError> {
+        let layout = self.config.layout;
         // Compact layouts reuse their tone keys as initials.
         let is_unambiguous_tone =
             !layout.has_ambiguous_tone_keys() && layout.is_tone_key(character);
         if is_unambiguous_tone && !self.touch_phonetic_pending() {
-            return self.character(character, Modifiers::default(), effects);
+            if !self.desktop_phonetics_enabled() {
+                return self.character(character, Modifiers::default(), effects);
+            }
+            return self.state.smart.character(
+                &self.database,
+                character,
+                Modifiers::default(),
+                &self.config.smart,
+                effects,
+            );
         }
+        let desktop = self.desktop_phonetics_enabled();
         let raw_limit =
-            if layout == BopomofoLayout::HanyuPinyin && self.touch_phonetic_grid_enabled() {
-                self.config.smart.max_completed_syllables * MAX_PINYIN_GRID_KEYS_PER_SYLLABLE
+            if self.phonetic_grid_enabled() && (desktop || layout == BopomofoLayout::HanyuPinyin) {
+                (self.config.smart.max_completed_syllables + usize::from(desktop))
+                    * MAX_PINYIN_GRID_KEYS_PER_SYLLABLE
             } else {
                 MAX_TOUCH_PHONETIC_KEYS
             };
@@ -1997,16 +2144,141 @@ impl InputSession {
             .ok_or_else(|| {
                 EngineError::InvalidInput("suggestion index is outside the live list".into())
             })?;
-        self.state.smart.choose_touch_words(
+        let append = !self.desktop_phonetics_enabled();
+        self.state.smart.choose_phonetic_words(
             &self.database,
-            &choice.chunks,
+            PhoneticWordInput {
+                chunks: &choice.chunks,
+                raw: (!append || self.phonetic_grid_enabled())
+                    .then_some(self.state.touch_phonetic.raw.as_str()),
+            },
             &self.config.smart,
             learn,
+            append,
             effects,
         )?;
         self.consume_touch_raw_prefix(choice.consumed);
         self.clear_candidates();
         self.update_touch_phonetic(effects)
+    }
+
+    fn resolve_desktop_phonetics(&mut self, effects: &mut Effects) -> Result<bool, EngineError> {
+        if self.touch_phonetic_pending() {
+            self.accept_touch_grid_prefix(effects)?;
+        }
+        let resolved = !self.touch_phonetic_pending();
+        effects.beep |= !resolved;
+        Ok(resolved)
+    }
+
+    fn complete_desktop_first_tone(&mut self, effects: &mut Effects) -> Result<bool, EngineError> {
+        let pending = &self.state.touch_phonetic;
+        if self
+            .touch_grid_preview()
+            .is_none_or(|preview| preview.consumed != pending.raw.len())
+        {
+            return Ok(false);
+        }
+        let raw = format!("{} ", pending.raw);
+        // Parse the whole pending phrase with a first-tone delimiter on its
+        // final syllable. A partial match must not consume the user's Space.
+        let Some(choice) = suggestions_with_choices(
+            self.config.layout,
+            &raw,
+            &self.database,
+            &self.state.user_data,
+            self.config.learning.user_phrases,
+            &self.candidate_filter,
+            &pending.grid.locks,
+        )?
+        .into_iter()
+        .find(|choice| choice.consumed == raw.len()) else {
+            return Ok(false);
+        };
+        self.state.touch_phonetic.raw = raw;
+        self.state.touch_phonetic.grid.retained_preview = Some(choice);
+        self.accept_touch_grid_prefix(effects)?;
+        Ok(true)
+    }
+
+    fn desktop_phonetic_key(
+        &mut self,
+        key: Key,
+        modifiers: Modifiers,
+        effects: &mut Effects,
+    ) -> Result<(), EngineError> {
+        match key {
+            Key::Backspace => self.touch_phonetic_key(key, effects),
+            Key::Escape if self.config.smart.clear_composing_with_escape && !modifiers.shift => {
+                self.clear_composition();
+                effects.discard_composition = true;
+                Ok(())
+            }
+            Key::Escape => self.touch_phonetic_key(key, effects),
+            Key::Space if self.touch_first_tone_query().is_some() => {
+                self.touch_phonetic_key(key, effects)
+            }
+            Key::Space if !self.config.smart.space_opens_candidates => {
+                // A compact layout may reuse the final tone key as an initial.
+                // Honor the full preview's explicit tone before trying a new
+                // first-tone delimiter, just as the touch insertion policy does.
+                let explicit_final_tone = self.pending_space_is_first_tone() == Some(false);
+                if (explicit_final_tone || !self.complete_desktop_first_tone(effects)?)
+                    && self.resolve_desktop_phonetics(effects)?
+                {
+                    self.key(key, modifiers, effects)?;
+                }
+                Ok(())
+            }
+            _ => {
+                if self.resolve_desktop_phonetics(effects)? {
+                    self.key(key, modifiers, effects)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn uses_touch_space_insertion(&self) -> bool {
+        self.config.profile == BehaviorProfile::Touch
+            && self.phonetic_grid_enabled()
+            && !self.config.smart.space_opens_candidates
+    }
+
+    fn pending_space_is_first_tone(&self) -> Option<bool> {
+        let raw = &self.state.touch_phonetic.raw;
+        let syllables = self.touch_grid_syllables();
+        let last = syllables.last().filter(|last| last.end == raw.len())?;
+        let source = &raw[last.start..last.end];
+        let completed = syllable_queries(self.config.layout, source).len() == 1
+            || self
+                .state
+                .touch_phonetic
+                .grid
+                .locks
+                .iter()
+                .any(|choice| choice.end == raw.len());
+        Some(!completed)
+    }
+
+    /// Touch Space specifies only the final untoned syllable. A completed tone
+    /// or explicit choice is followed by a real, still-editable composing space.
+    fn touch_grid_space(&mut self, effects: &mut Effects) -> Result<(), EngineError> {
+        match self.pending_space_is_first_tone() {
+            None => {
+                effects.beep = true;
+                Ok(())
+            }
+            Some(true) => self.push_phonetic_key(' ', effects),
+            Some(false) => {
+                self.accept_touch_grid_prefix(effects)?;
+                self.state
+                    .smart
+                    .direct_text(&self.database, " ", &self.config.smart, effects)?;
+                self.clear_candidates();
+                Ok(())
+            }
+        }
     }
 
     fn touch_phonetic_key(&mut self, key: Key, effects: &mut Effects) -> Result<(), EngineError> {
@@ -2032,6 +2304,9 @@ impl InputSession {
                     self.clear_touch_phonetic();
                     effects.discard_composition = self.state.smart.is_empty();
                 }
+            }
+            Key::Space if self.uses_touch_space_insertion() => {
+                self.touch_grid_space(effects)?;
             }
             Key::Space | Key::Return if self.state.touch_phonetic.grid.target.is_some() => {
                 self.select_absolute(self.selected_index(), effects)?;
@@ -2197,7 +2472,7 @@ impl InputSession {
             return self.key(Key::Space, modifiers, effects);
         }
         if self.config.method == InputMethod::Smart {
-            if self.touch_phonetic_pending() {
+            if self.touch_phonetic_pending() && !self.desktop_phonetics_enabled() {
                 self.accept_touch_grid_prefix(effects)?;
                 self.clear_touch_phonetic();
             }
@@ -2384,6 +2659,35 @@ impl InputSession {
             effects.beep = true;
             return Ok(());
         }
+        if self.desktop_phonetics_enabled() {
+            if !shortcut
+                && !modifiers.caps_lock
+                && !character.is_ascii_uppercase()
+                && !(modifiers.shift && character.is_ascii_alphabetic())
+                && self.config.layout.is_reading_key(character)
+                && self.state.smart.touch_reading_keys().is_empty()
+            {
+                self.state.smart.cancel_phrase_mark();
+                return self.push_phonetic_key(character, effects);
+            }
+            if self.touch_phonetic_pending() {
+                if shortcut
+                    && !(self.touch_grid_preview().is_some_and(|preview| {
+                        preview.consumed == self.state.touch_phonetic.raw.len()
+                    }) && self.state.smart.has_control_punctuation(
+                        &self.database,
+                        character,
+                        modifiers,
+                    )?)
+                {
+                    effects.beep = true;
+                    return Ok(());
+                }
+                if !self.resolve_desktop_phonetics(effects)? {
+                    return Ok(());
+                }
+            }
+        }
         self.state.smart.character(
             &self.database,
             character,
@@ -2485,6 +2789,9 @@ impl InputSession {
             return Ok(());
         }
         if self.touch_phonetic_pending() {
+            if self.desktop_phonetics_enabled() {
+                return self.desktop_phonetic_key(key, modifiers, effects);
+            }
             return self.touch_phonetic_key(key, effects);
         }
         if self.config.method == InputMethod::Smart && self.state.candidates.is_empty() {

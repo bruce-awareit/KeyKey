@@ -2,10 +2,13 @@
   "General": {
     "DefaultChineseMode": "True",
     "IgnoreCapsLockInChinese": "False",
+    "ShiftFollowsCapsLock": "False",
+    "UseKeypadForCandidateSelection": "False",
     "LiteralKeypad": "True",
     "CandidateWindowStyle": "Vertical",
     "ToggleInputMethodWithControlBackslash": "True",
     "ToggleInputModeWithShift": "True",
+    "ShiftToggleTimeoutMilliseconds": "300",
     "PlaySoundOnTypingError": "True",
     "TraditionalToSimplified": "False"
   },
@@ -16,6 +19,7 @@
     "TraditionalSelectionKeys": "123456789",
     "SmartMandarin": {
       "ShowCandidateListWithSpace": "True",
+      "OmitTone": "False",
       "CandidateCursorAtEndOfTargetBlock": "False",
       "CandidateSelectionKeys": "123456789",
       "ComposingTextBufferSize": "10",

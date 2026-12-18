@@ -1,5 +1,7 @@
 # Guanyinma Windows TSF 接合
 
+好打注音關閉空白選字時，桌面的[空白鍵規則](SMART_MANDARIN_SPACE_BEHAVIOR.md)為：未定調的末音節先指定一聲，已有聲調或明確選字後插入真正空格；前面的聲調條件保留。開啟空白選字時沿用候選操作。
+
 Windows 1.5.0 同一個 TSF frontend 的四種輸入法固定使用 Guanyinma Rust 核心。一般設定沒有核心選項，舊 `InputCore` 偏好不影響輸入；產品不建置或回退到 Manjusri／Generic 原核心。正式發布狀態仍以 README 與安裝文件為準。
 
 ## 輸入與宿主權責
@@ -37,6 +39,8 @@ Guanyinma 詞庫的讀音編解碼經無資料庫／session 的 `guanyinma_readi
 ## 建置
 
 Guanyinma 為必要建置依賴，需要 Python 3.11 以上與 `Source/Guanyinma/rust-toolchain.toml` 鎖定的 Rustup 工具鏈。x64 使用 `x86_64-pc-windows-msvc`，x86 使用 `i686-pc-windows-msvc`；建置兩者前需安裝相應 Rust target。原有 CMake presets 與產品版號來源維持不變。
+
+ARM64 增加 `aarch64-pc-windows-msvc`／`win-arm64` 及獨立 preset，維持相同核心、SQLite 與 CRT。完整核心測試在原生 ARM64 runner 執行；TSF 的 ARM64X 入口、相容宿主與發布驗收另見 [Windows ARM64](WINDOWS_ARM64_TSF.md)。
 
 `tools/build-windows-core.py` 只執行鎖定依賴的 Release build，Rust 與原生 FE 共用 `+crt-static`／`/MT` 及 bundled SQLite。C++ header 直接取自 Cargo.lock 解析到的 `libsqlite3-sys`，不使用舊版 bundled header，也不混用 WinSQLite 的 x86 stdcall ABI。原生 Debug 仍使用 `/MT`，保持 CRT 一致，並可產生原生偵錯資訊。Rust 分配的物件只經 C ABI 對應 close 釋放；靜態連結不另部署 Rust DLL。
 

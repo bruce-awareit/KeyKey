@@ -1,7 +1,7 @@
-# 琦琦輸入法 / chichi77 KeyKey
+# 琦琦輸入法 / chichi77 KeyKey [Web](https://polobread.github.io/KeyKeyWeb/)
 
 正式支援 **Windows、macOS、iOS、Android、Linux 與 FreeBSD 六大平台**。
-Android 原始碼版號為 **1.5.2**，其他五個平台為 **1.5.1**。Android 與 iOS 新增鍵盤高度拖曳、漢語拼音鍵盤，以及「好打注音省略聲調」選項。各平台仍須完成發布程序。下載桌面正式版請查 [已發布版本](https://github.com/polobread/KeyKey/releases)，手機版以各商店列出的版本為準。
+六平台產品原始碼版號為 **1.5.6**。手機與桌面版的變更見 [1.5.6 更新紀錄](CHANGELOG.md#156)。好打注音可開啟「省略聲調」，Android 與 iOS 支援倚天和倚天 26 鍵。下載桌面正式版請查 [已發布版本](https://github.com/polobread/KeyKey/releases)，手機版以各商店列出的版本為準。
 macOS、Windows 與 Ubuntu 24.04 安裝包由 GitHub Release 提供；FreeBSD 透過 ports／pkg 安裝，
 套件庫版本可能較晚上架。Android 與 iOS 可分別從 [Google Play](https://play.google.com/store/apps/details?id=tw.chichi77.keykey.android) 與 [App Store](https://apps.apple.com/tw/app/%E7%90%A6%E7%90%A6%E8%BC%B8%E5%85%A5%E6%B3%95/id6807832939) 下載安裝。
 
@@ -69,7 +69,7 @@ Guanyinma 以 Rust 實作，讓 Windows、macOS、iOS、Android、Linux 與 Free
 | 平台 | 實作與支援範圍 |
 |---|---|
 | macOS | InputMethodKit；macOS 15 以上、Apple Silicon |
-| Windows | 原生 TSF；1.5.1 提供 Windows 10 起的 x64／x86 建置；Windows 10 尚待實機驗證 |
+| Windows | 原生 TSF，支援 Windows 10 以上的 x64／x86。Windows 10 已通過實機驗證 |
 | Android | 原生 IME；Android 8 以上，支援觸控與外接鍵盤，不需網路權限 |
 | iOS | Swift custom keyboard extension、安裝引導 App 與 App 內實體鍵盤編輯器；不要求完整取用權限、不連網 |
 | Linux | Ubuntu Desktop 24.04 LTS、GNOME Shell 46、Fcitx 5、amd64；注音、倉頡、簡易 |
@@ -84,7 +84,7 @@ Guanyinma 以 Rust 實作，讓 Windows、macOS、iOS、Android、Linux 與 Free
 
 iOS 不允許第三方 keyboard extension 接管 USB／藍牙鍵盤，因此無法在備忘錄、LINE 或
 Safari 中提供系統級實體鍵盤注音。琦琦容器 App 另附「實體鍵盤編輯器」：在 App 前景
-使用同一套注音引擎與固定直排 `1–9` 候選完成文字，再以複製或 iOS 分享面板送到其他 App。
+使用同一套注音引擎與直排候選完成文字；好打注音可選 `12345678`、`asdfghjk`、`asdfzxcv` 三組選字按鍵，再以複製或 iOS 分享面板送到其他 App。
 
 ## 下載與發行
 
@@ -92,20 +92,20 @@ Safari 中提供系統級實體鍵盤注音。琦琦容器 App 另附「實體�
 Linux／FreeBSD 透過官方下載頁及套件管理器更新。簽章、GitHub Release／CDN 設定與 ports／pkg
 流程見[桌面更新說明](update/README.md)。
 
-下表列出 1.5.1 資產發布後的下載入口。台灣 AWS CDN 與對應 GitHub Assets 內容相同，無須登入。
+下表列出桌面正式版 1.5.3 的下載入口。台灣 AWS CDN 與對應 GitHub Assets 內容相同，無須登入。
 
-| 平台 | 發布目標 | GitHub Release | 台灣 AWS 下載點 |
+| 平台 | 正式版 | GitHub Release | 台灣 AWS 下載點 |
 | --- | --- | --- | --- |
-| macOS Apple Silicon | 1.5.1 | [Release](https://github.com/polobread/KeyKey/releases/tag/v1.5.1) | [PKG ZIP](https://download.aws.polobread.com/keykey/releases/download/v1.5.1/chichi77-KeyKey-1.5.1-macos-arm64.pkg.zip) · [SHA-256](https://download.aws.polobread.com/keykey/releases/download/v1.5.1/chichi77-KeyKey-1.5.1-macos-arm64.pkg.zip.sha256) |
-| Windows x64／x86 | 1.5.1 | [Release](https://github.com/polobread/KeyKey/releases/tag/v1.5.1) | [安裝包與校驗檔](https://github.com/polobread/KeyKey/releases/tag/v1.5.1#台灣-aws-下載點) |
-| Ubuntu 24.04 amd64 | 1.5.1 | [Release](https://github.com/polobread/KeyKey/releases/tag/v1.5.1) | [DEB、面板與校驗檔](https://github.com/polobread/KeyKey/releases/tag/v1.5.1#台灣-aws-下載點) |
+| macOS Apple Silicon | 1.5.3 | [Release](https://github.com/polobread/KeyKey/releases/tag/v1.5.3) | [PKG ZIP](https://download.aws.polobread.com/keykey/releases/download/v1.5.3/chichi77-KeyKey-1.5.3-macos-arm64.pkg.zip) · [SHA-256](https://download.aws.polobread.com/keykey/releases/download/v1.5.3/chichi77-KeyKey-1.5.3-macos-arm64.pkg.zip.sha256) |
+| Windows x64／x86 | 1.5.3 | [Release](https://github.com/polobread/KeyKey/releases/tag/v1.5.3) | [安裝包與校驗檔](https://github.com/polobread/KeyKey/releases/tag/v1.5.3#台灣-aws-下載點) |
+| Ubuntu 24.04 amd64 | 1.5.3 | [Release](https://github.com/polobread/KeyKey/releases/tag/v1.5.3) | [DEB、面板與校驗檔](https://github.com/polobread/KeyKey/releases/tag/v1.5.3#台灣-aws-下載點) |
 
-macOS [建置資訊](https://download.aws.polobread.com/keykey/releases/download/v1.5.1/chichi77-KeyKey-1.5.1-macos-build-info.json)可核對版本、來源提交與安裝包 SHA-256。
+macOS [建置資訊](https://download.aws.polobread.com/keykey/releases/download/v1.5.3/chichi77-KeyKey-1.5.3-macos-build-info.json)可核對版本、來源提交與安裝包 SHA-256。
 
 - macOS 一般使用者請從[圖文安裝與使用指南](MACOS_INSTALL.md)開始：含下載、啟用、注音選字、詞庫設定及常見問題。
-- [Windows 1.5.1 安裝與使用指南](WINDOWS_INSTALL.md)說明安裝精靈、好打／傳統注音切換與設定畫面；自行建置與測試見 [Windows TSF README](Source/Loaders/Windows-TSF/README.md)。
-- Ubuntu 24.04 使用者請看[Linux 1.5.1 安裝與使用指南](LINUX_INSTALL.md)：`.deb` 套件安裝、Fcitx 5 設定與實際桌面截圖。
-- FreeBSD 使用者請看[安裝與使用指南](FREEBSD_INSTALL.md)：套件庫安裝、ports 原始碼編譯 1.5.1、Fcitx 5 設定與操作截圖。套件資訊見 [FreshPorts：chinese/fcitx5-keykey](https://www.freshports.org/chinese/fcitx5-keykey/)。
+- [Windows 安裝與使用指南](WINDOWS_INSTALL.md)說明安裝精靈、四種輸入法與新版設定；[功能圖解與索引](docs/WINDOWS_FEATURE_GUIDE.md)以 Windows 為主，補充 macOS 差異。自行建置與測試見 [Windows TSF README](Source/Loaders/Windows-TSF/README.md)。
+- Ubuntu 24.04 使用者請看[Linux 安裝與使用指南](LINUX_INSTALL.md)：`.deb` 套件安裝、Fcitx 5 設定與實際桌面截圖。
+- FreeBSD 使用者請看[安裝與使用指南](FREEBSD_INSTALL.md)：套件庫安裝、ports 原始碼編譯、Fcitx 5 設定與操作截圖。套件資訊見 [FreshPorts：chinese/fcitx5-keykey](https://www.freshports.org/chinese/fcitx5-keykey/)。
 - 想自行編譯 Linux 版，請看[`./configure` 編譯安裝與使用指南](LINUX_CONFIGURE_INSTALL.md)：下載完整原始碼、編譯測試、啟用輸入法與移除。
 - iPhone／iPad 使用者請看[iOS 安裝與使用指南](IOS_INSTALL.md)；可從[《琦琦輸入法》App Store 頁面](https://apps.apple.com/tw/app/%E7%90%A6%E7%90%A6%E8%BC%B8%E5%85%A5%E6%B3%95/id6807832939)安裝。
 - Android 手機／平板使用者請看[Android 安裝與使用指南](ANDROID_INSTALL.md)；可直接從[Google Play 商店](https://play.google.com/store/apps/details?id=tw.chichi77.keykey.android)安裝正式版。
@@ -159,7 +159,8 @@ Windows 由 Actions 呼叫與本機共用的 PowerShell 完成建置、測試及
 - [macOS 圖文安裝與使用指南](MACOS_INSTALL.md)：首次安裝、日常選字、符號與偏好設定
 - [macOS App Store Connect 上架可行性與發行計畫](docs/MACOS_APP_STORE_PLAN.md)：Apple
   現行政策阻礙、第三方輸入法經驗、商店外發行改善與未來上架 gate
-- [Windows 1.5.1 安裝與使用指南](WINDOWS_INSTALL.md)：新版安裝精靈、啟用、選字、設定與解除安裝
+- [功能圖解與索引](docs/WINDOWS_FEATURE_GUIDE.md)：四種輸入法、省略聲調、Shift、Caps Lock、符號表、倉頡提前選字與候選窗比例；Windows 為主、macOS 補充
+- [Windows 安裝與使用指南](WINDOWS_INSTALL.md)：安裝精靈、啟用、選字、新版設定與解除安裝
 - [Linux 安裝與使用指南](LINUX_INSTALL.md)：Ubuntu 24.04 的套件安裝、Fcitx 5 設定、注音選字與實拍圖
 - [Linux `./configure` 編譯安裝與使用指南](LINUX_CONFIGURE_INSTALL.md)：Ubuntu 24.04 的原始碼安裝、啟用、試打與移除
 - [iOS 安裝與使用指南](IOS_INSTALL.md)：App Store 安裝、加入鍵盤、日常操作與實體鍵盤編輯器
@@ -196,7 +197,7 @@ bigram 資料、計數及權重，包括匯出檔及併入資料庫的相應部�
 
 六大平台均提供「好打注音」整句組字模式，
 並可切回傳統逐字注音；已發布套件的功能仍以各版本安裝指南為準。目前原始碼共用預先產生的
-1.5.0 模型，平台建置只驗證與複製，不各自重建。模型以 McBopomofo 的 MIT 授權資料為基礎，
+1.5.3 模型，平台建置只驗證與複製，不各自重建。模型以 McBopomofo 的 MIT 授權資料為基礎，
 Bigram 使用 2,300 篇合成文章建模，固定 131 篇文章驗證，並依專案流程整合詞條與讀音補充；
 不使用 Yahoo 未釋出的中研院語料。來源及內容雜湊以[模型 manifest](DataSource/AISyntheticBigram/smart-mandarin-model-manifest.json)為準。
 合成資料不代表完整的臺灣繁中語料分布，也不保證各種文章都能免選字。
@@ -205,14 +206,14 @@ Bigram 使用 2,300 篇合成文章建模，固定 131 篇文章驗證，並依�
 
 ## English
 
-The source version is **1.5.2 on Android** and **1.5.1 on the other five platforms**. Android and iOS add keyboard height adjustment by dragging, a Hanyu Pinyin layout, and optional tone omission for Smart Phonetic. See [published releases](https://github.com/polobread/KeyKey/releases) for desktop downloads, and check the App Store and Google Play listings for the available mobile version.
+The source version is **1.5.6** on all six platforms. See the [1.5.6 changelog](CHANGELOG.md#156) for mobile and desktop changes. Android and iOS support keyboard height adjustment by dragging, a Hanyu Pinyin layout, and optional tone omission for Smart Phonetic. See [published releases](https://github.com/polobread/KeyKey/releases) for desktop downloads and the App Store and Google Play listings for available mobile versions.
 FreeBSD uses ports/pkg; binary package repositories may receive the update later.
 Download and install the Android and iOS apps from [Google Play](https://play.google.com/store/apps/details?id=tw.chichi77.keykey.android) and the [App Store](https://apps.apple.com/tw/app/%E7%90%A6%E7%90%A6%E8%BC%B8%E5%85%A5%E6%B3%95/id6807832939), respectively.
 
 All six platforms implement Smart Phonetic
 sentence composition, with Traditional Phonetic available as an
 option. For published builds, consult the installation guide for that version.
-Current sources share the pre-generated 1.5.0 model based on MIT-licensed McBopomofo
+Current sources share the pre-generated 1.5.3 model based on MIT-licensed McBopomofo
 data. Platform builds verify and copy it rather than rebuild it independently.
 Bigram training uses 2,300 synthetic articles, with 131 fixed validation
 articles and separately maintained phrase and reading supplements; the
@@ -301,16 +302,16 @@ iOS.
 
 ### Downloads and releases
 
-The following links provide 1.5.1 downloads once the platform assets are published. Taiwan AWS downloads contain the same bytes as GitHub Assets.
+The following links provide the published 1.5.3 desktop downloads. Taiwan AWS downloads contain the same bytes as GitHub Assets.
 
-| Platform | Release target | GitHub Release | Taiwan AWS downloads |
+| Platform | Published version | GitHub Release | Taiwan AWS downloads |
 | --- | --- | --- | --- |
-| macOS Apple Silicon | 1.5.1 | [Release](https://github.com/polobread/KeyKey/releases/tag/v1.5.1) | [PKG ZIP](https://download.aws.polobread.com/keykey/releases/download/v1.5.1/chichi77-KeyKey-1.5.1-macos-arm64.pkg.zip) · [SHA-256](https://download.aws.polobread.com/keykey/releases/download/v1.5.1/chichi77-KeyKey-1.5.1-macos-arm64.pkg.zip.sha256) |
-| Windows x64/x86 | 1.5.1 | [Release](https://github.com/polobread/KeyKey/releases/tag/v1.5.1) | [Installers and checksums](https://github.com/polobread/KeyKey/releases/tag/v1.5.1#台灣-aws-下載點) |
-| Ubuntu 24.04 amd64 | 1.5.1 | [Release](https://github.com/polobread/KeyKey/releases/tag/v1.5.1) | [DEBs, panel, and checksums](https://github.com/polobread/KeyKey/releases/tag/v1.5.1#台灣-aws-下載點) |
+| macOS Apple Silicon | 1.5.3 | [Release](https://github.com/polobread/KeyKey/releases/tag/v1.5.3) | [PKG ZIP](https://download.aws.polobread.com/keykey/releases/download/v1.5.3/chichi77-KeyKey-1.5.3-macos-arm64.pkg.zip) · [SHA-256](https://download.aws.polobread.com/keykey/releases/download/v1.5.3/chichi77-KeyKey-1.5.3-macos-arm64.pkg.zip.sha256) |
+| Windows x64/x86 | 1.5.3 | [Release](https://github.com/polobread/KeyKey/releases/tag/v1.5.3) | [Installers and checksums](https://github.com/polobread/KeyKey/releases/tag/v1.5.3#台灣-aws-下載點) |
+| Ubuntu 24.04 amd64 | 1.5.3 | [Release](https://github.com/polobread/KeyKey/releases/tag/v1.5.3) | [DEBs, panel, and checksums](https://github.com/polobread/KeyKey/releases/tag/v1.5.3#台灣-aws-下載點) |
 
 - First-time macOS setup, illustrated steps, and troubleshooting: [macOS installation guide (Traditional Chinese)](MACOS_INSTALL.md).
-- The [Windows 1.5.1 installation guide (Traditional Chinese)](WINDOWS_INSTALL.md) covers the installer, typing modes, and settings; see the [Windows TSF README](Source/Loaders/Windows-TSF/README.md) for building and testing.
+- The [Windows installation guide (Traditional Chinese)](WINDOWS_INSTALL.md) covers installation and settings. The [illustrated feature guide (Traditional Chinese)](docs/WINDOWS_FEATURE_GUIDE.md) covers daily Windows use with macOS notes; see the [Windows TSF README](Source/Loaders/Windows-TSF/README.md) for building and testing.
 - Ubuntu 24.04 installation, Fcitx 5 setup, and typing with desktop screenshots: [Linux installation guide (Traditional Chinese)](LINUX_INSTALL.md).
 - FreeBSD packages, ports builds, desktop setup, and screenshots: [FreeBSD installation guide (Traditional Chinese)](FREEBSD_INSTALL.md). Port information: [FreshPorts: chinese/fcitx5-keykey](https://www.freshports.org/chinese/fcitx5-keykey/).
 - Build and install the Ubuntu 24.04 version from source with `./configure`: [Linux source installation and usage guide (Traditional Chinese)](LINUX_CONFIGURE_INSTALL.md).
@@ -377,7 +378,8 @@ approval. See [AGENTS.md](AGENTS.md) and the
 
 - [1.5.0 shared-core migration](docs/CROSS_PLATFORM_V1_5_0_RELEASE.md): release summary, migration boundaries, and platform acceptance requirements
 - [macOS App Store Connect feasibility and distribution plan (Traditional Chinese)](docs/MACOS_APP_STORE_PLAN.md): current Apple policy blocker, external distribution improvements, and future go/no-go gates
-- [Windows 1.5.1 installation and use guide (Traditional Chinese)](WINDOWS_INSTALL.md): new installer, setup, typing, preferences, and removal
+- [Illustrated feature guide (Traditional Chinese)](docs/WINDOWS_FEATURE_GUIDE.md): Windows input methods, tone omission, shortcuts, symbols, and candidate appearance, with macOS notes
+- [Windows installation and use guide (Traditional Chinese)](WINDOWS_INSTALL.md): installer, setup, typing, preferences, and removal
 - [Linux installation and use guide (Traditional Chinese)](LINUX_INSTALL.md): Ubuntu 24.04 packages, Fcitx 5 setup, typing, and desktop screenshots
 - [Linux `./configure` installation and use guide (Traditional Chinese)](LINUX_CONFIGURE_INSTALL.md): source build, Fcitx 5 setup, typing, and removal on Ubuntu 24.04
 - [Android installation and use guide (Traditional Chinese)](ANDROID_INSTALL.md): Google Play production installation, keyboard setup, touch and hardware keyboard use

@@ -617,7 +617,11 @@ struct SplitKeyboardLayoutProfileTests {
     @Test func splitPresetKeepsSixKeysPerSideAcrossEveryPlacementAndWidth() throws {
         let profile = KeyboardLayoutProfile.alignedSplit
         let split = try #require(profile.splitGeometry)
-        #expect(split.punctuation == ["，", "。", "、", "？"])
+        #expect(split.punctuation(for: .bopomofo) == ["，", "。", "、", "？"])
+        #expect(split.punctuation(for: .english) == ["，", "。", "、", "？"])
+        #expect(split.punctuation(for: .numberSymbols) == [",", ".", "､", "?"])
+        #expect(KeyboardLayout.numberRows[3][9] == "...")
+        #expect(Array(KeyboardLayout.shiftedNumberRows[1].prefix(2)) == ["+", "-"])
         for orientation in KeyboardLayoutProfile.Orientation.allCases {
             for plane in KeyboardLayoutProfile.Plane.allCases {
                 for shifted in [false, true] {
@@ -681,7 +685,7 @@ struct SplitKeyboardLayoutProfileTests {
                     #expect(abs(controls[settings].width / controls[mode].width - 1.25 / 1.5) < 0.001)
                     #expect(abs(controls[boundary - 1].width / controls[mode].width - 2 / 1.5) < 0.001)
                     #expect(abs(controls[boundary].width - controls[rightControl].width) < 0.001)
-                    #expect(abs(controls[boundary].width - controls[enter].width) < 0.001)
+                    #expect(abs(controls[enter].width / controls[boundary].width - 2.8 / 2) < 0.001)
                     #expect(controls[boundary - 1].maxX < controls[boundary].minX)
                     #expect(controls.allSatisfy { $0.height == 44 })
                 }

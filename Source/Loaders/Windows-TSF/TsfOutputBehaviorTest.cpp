@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <vector>
 #include <deque>
+#include <functional>
 #include <thread>
 #include <dwmapi.h>
 #include "InputMethods.h"
@@ -33,6 +34,12 @@ struct TextServiceTestAccess {
     static void closeSymbols(TextService& s) { s.closeSymbols(); }
     static bool routeSymbol(TextService& s,const std::wstring& text) { return s.routeSymbol(text); }
     static HWND symbolDispatch(TextService& s) { return s.symbolDispatchWindow_; }
+    static ULONGLONG shiftStart(TextService& s) { return s.shiftPressedAt_; }
+    static void shiftStart(TextService& s, ULONGLONG time) { s.shiftPressedAt_ = time; }
+    static bool shiftReady(TextService& s, ITfContext* context, UINT side, ULONGLONG time) {
+        return s.shiftGestureReady(context, side, time);
+    }
+    static bool chinese(TextService& s) { return s.chineseMode_; }
     static void fresh(TextService& s) { s.composition_.Reset(); s.compositionContext_.Reset(); }
     static size_t queued(TextService& s) { return s.inputQueue_.size(); }
     static void manager(TextService& s,ITfThreadMgr* manager) {
@@ -103,6 +110,7 @@ struct Document {
     int failReadAfter = -1, reads = 0;
     int malformedReadAt = -1;
     ULONG malformedCount = 1025;
+    std::function<void()> afterWrite;
 };
 class Range final : public ITfRange {
 public:
@@ -127,7 +135,9 @@ public:
         if (document->failWrite) return E_FAIL;
         std::wstring replacement = text ? std::wstring(text,count) : L"";
         document->text.replace(start,end-start,replacement); end = start+count;
-        document->writes.push_back(replacement); return S_OK;
+        document->writes.push_back(replacement);
+        auto callback=std::move(document->afterWrite); if (callback) callback();
+        return S_OK;
     }
     STDMETHODIMP Clone(ITfRange** copy) override { *copy = new Range(document,start,end); return S_OK; }
     STDMETHODIMP Collapse(TfEditCookie, TfAnchor anchor) override {
@@ -144,7 +154,12 @@ public:
     STDMETHODIMP GetEmbedded(TfEditCookie,REFGUID,REFIID,IUnknown**) override { return E_NOTIMPL; }
     STDMETHODIMP InsertEmbedded(TfEditCookie,DWORD,IDataObject*) override { return E_NOTIMPL; }
     STDMETHODIMP ShiftStartToRange(TfEditCookie,ITfRange*,TfAnchor) override { return E_NOTIMPL; }
-    STDMETHODIMP ShiftEndToRange(TfEditCookie,ITfRange*,TfAnchor) override { return E_NOTIMPL; }
+    STDMETHODIMP ShiftEndToRange(TfEditCookie,ITfRange* other,TfAnchor anchor) override {
+        auto* range=static_cast<Range*>(other);
+        end=anchor==TF_ANCHOR_START ? range->start : range->end;
+        if (end<start) start=end;
+        return S_OK;
+    }
     STDMETHODIMP ShiftStartRegion(TfEditCookie,TfShiftDir,BOOL*) override { return E_NOTIMPL; }
     STDMETHODIMP ShiftEndRegion(TfEditCookie,TfShiftDir,BOOL*) override { return E_NOTIMPL; }
     STDMETHODIMP IsEmpty(TfEditCookie,BOOL* empty) override { *empty = start == end; return S_OK; }
@@ -248,6 +263,7 @@ public:
     STDMETHODIMP SetSelection(TfEditCookie,ULONG count,const TF_SELECTION* selections) override {
         if (document->failSelection) return E_FAIL;
         if (count != 1) return E_INVALIDARG;
+        if (reuseSelection) liveSelection=selections[0].range;
         document->caret = static_cast<Range*>(selections[0].range)->end; return S_OK;
     }
     STDMETHODIMP InsertTextAtSelection(TfEditCookie,DWORD flags,const WCHAR* text,LONG count,ITfRange** range) override {
@@ -260,11 +276,17 @@ public:
     }
     STDMETHODIMP StartComposition(TfEditCookie,ITfRange* range,ITfCompositionSink* sink,ITfComposition** composition) override {
         if (rejectComposition) { *composition=nullptr; return S_OK; }
-        *composition = new Composition(range,sink); return S_OK;
+        *composition = new Composition(range,sink);
+        auto callback=std::move(afterStart); if (callback) callback(); return S_OK;
     }
     STDMETHODIMP GetProperty(REFGUID,ITfProperty** property) override { *property=nullptr; return E_NOINTERFACE; }
     STDMETHODIMP InWriteSession(TfClientId,BOOL*) override { return E_NOTIMPL; }
     STDMETHODIMP GetSelection(TfEditCookie,ULONG,ULONG,TF_SELECTION* selection,ULONG* fetched) override {
+        auto callback=std::move(afterReadSelection); if (callback) callback();
+        if (reuseSelection && liveSelection) {
+            auto* range=static_cast<Range*>(liveSelection.Get()); range->start=range->end=document->caret;
+            selection->range=liveSelection.Get(); selection->range->AddRef(); *fetched=1; return S_OK;
+        }
         selection->range=new Range(document,document->caret,document->caret); *fetched=1; return S_OK;
     }
     STDMETHODIMP GetStart(TfEditCookie,ITfRange**) override { return E_NOTIMPL; }
@@ -283,7 +305,10 @@ public:
         if (cookie==2) layoutSink.Reset(); return S_OK;
     }
     STDMETHODIMP EnumViews(IEnumTfContextViews**) override { return E_NOTIMPL; }
-    STDMETHODIMP GetStatus(TF_STATUS* result) override { *result={}; result->dwDynamicFlags=readOnly ? TF_SD_READONLY : 0; return S_OK; }
+    STDMETHODIMP GetStatus(TF_STATUS* result) override {
+        auto callback=std::move(afterStatus); if (callback) callback();
+        *result={}; result->dwDynamicFlags=readOnly ? TF_SD_READONLY : 0; return S_OK;
+    }
     STDMETHODIMP GetAppProperty(REFGUID,ITfReadOnlyProperty**) override { return E_NOTIMPL; }
     STDMETHODIMP TrackProperties(const GUID**,ULONG,const GUID**,ULONG,ITfReadOnlyProperty**) override { return E_NOTIMPL; }
     STDMETHODIMP EnumProperties(IEnumTfProperties**) override { return E_NOTIMPL; }
@@ -306,6 +331,11 @@ public:
     ComPtr<ITfTextLayoutSink> layoutSink;
     ComPtr<ITfEditSession> pending;
     std::deque<ComPtr<ITfEditSession>> queued;
+    bool reuseSelection=false;
+    ComPtr<ITfRange> liveSelection;
+    std::function<void()> afterStart;
+    std::function<void()> afterReadSelection;
+    std::function<void()> afterStatus;
 private: ULONG references = 1;
 };
 ITfThreadMgr* MakeFocusManager(ITfContext* context);
@@ -440,11 +470,101 @@ void Fresh(Fixture& f,const std::string& method="SmartMandarin",bool chinese=tru
     TextServiceTestAccess::start(*f.service.Get(),method,chinese,full);
     Success(TextServiceTestAccess::track(*f.service.Get(),f.context.Get()),"Track ordered context");
 }
+void TestShiftToggle() {
+    struct KeyboardState {
+        BYTE saved[256]{};
+        KeyboardState() { Check(GetKeyboardState(saved) != 0, "Read thread keyboard state"); BYTE clear[256]{}; SetKeyboardState(clear); }
+        ~KeyboardState() { SetKeyboardState(saved); }
+    } keyboard;
+    const auto preference = [](bool enabled, const char* timeout) {
+        std::ofstream out(LoaderPreferencesPath(), std::ios::binary);
+        out << "<plist><dict><key>ToggleInputModeWithShift</key><string>" << (enabled ? "true" : "false")
+            << "</string><key>ShiftToggleTimeoutMilliseconds</key><string>" << timeout << "</string></dict></plist>";
+    };
+    const auto press = [](Fixture& f, UINT side, LPARAM flags = 0) {
+        BOOL eaten = FALSE;
+        Success(f.service->OnTestKeyDown(f.context.Get(), side, flags, &eaten), "Test Shift press");
+        Check(eaten, "Enabled Shift was not offered to OnKeyDown");
+        Success(f.service->OnKeyDown(f.context.Get(), side, flags, &eaten), "Shift press");
+        Check(!eaten, "Shift down must remain available to the host");
+    };
+    for (const auto& value : {std::pair<const char*, DWORD>{"300",300}, {"500",500}, {"1000",1000}, {"5000",5000}, {"unlimited",0}})
+        for (UINT side : {VK_LSHIFT, VK_RSHIFT}) {
+            preference(true, value.first);
+            Fixture f(L"", false, false); Fresh(f);
+            press(f, side);
+            const auto start = TextServiceTestAccess::shiftStart(*f.service.Get());
+            const auto duration = value.second ? value.second : 60000;
+            Check(TextServiceTestAccess::shiftReady(*f.service.Get(), f.context.Get(), side, start + duration), "Shift upper bound rejected");
+            Check(TextServiceTestAccess::shiftReady(*f.service.Get(), f.context.Get(), side, start + duration + 1) == !value.second,
+                "Shift upper bound or unlimited behavior incorrect");
+            Check(!TextServiceTestAccess::shiftReady(*f.service.Get(), f.context.Get(), side == VK_LSHIFT ? VK_RSHIFT : VK_LSHIFT, start),
+                "Opposite Shift release accepted");
+            press(f, side, static_cast<LPARAM>(1ULL << 30));
+            Check(TextServiceTestAccess::shiftStart(*f.service.Get()) == start, "Repeated Shift restarted the clock");
+            if (value.second) {
+                TextServiceTestAccess::shiftStart(*f.service.Get(), GetTickCount64() - value.second - 10);
+                BOOL eaten = TRUE;
+                f.service->OnTestKeyUp(f.context.Get(), side, 0, &eaten);
+                Check(!eaten && TextServiceTestAccess::chinese(*f.service.Get()), "Expired Shift changed mode");
+            }
+        }
+    for (const auto& method : kInputMethods) {
+        preference(true, "unlimited");
+        Fixture f(L"", false, false); Fresh(f, method.identifier);
+        for (bool target : {false, true}) {
+            press(f, VK_SHIFT); // Generic VK_SHIFT must normalize using its scan code.
+            BOOL eaten = FALSE;
+            f.service->OnTestKeyUp(f.context.Get(), VK_SHIFT, 0, &eaten); Check(eaten, "Shift release not offered");
+            f.service->OnTestKeyUp(f.context.Get(), VK_SHIFT, 0, &eaten); Check(eaten, "Repeated test callback consumed gesture");
+            f.service->OnKeyUp(f.context.Get(), VK_SHIFT, 0, &eaten);
+            Check(eaten && TextServiceTestAccess::chinese(*f.service.Get()) == target, "Four-method Shift mode transition failed");
+            f.service->OnKeyUp(f.context.Get(), VK_SHIFT, 0, &eaten); Check(!eaten, "Duplicate release toggled twice");
+        }
+        press(f, VK_RSHIFT);
+        BOOL eaten = FALSE;
+        f.service->OnTestKeyDown(f.context.Get(), VK_LEFT, 0, &eaten);
+        press(f, VK_RSHIFT, static_cast<LPARAM>(1ULL << 30));
+        f.service->OnKeyUp(f.context.Get(), VK_RSHIFT, 0, &eaten);
+        Check(!eaten && TextServiceTestAccess::chinese(*f.service.Get()), "Chord/repeat re-armed Shift");
+        press(f, VK_LSHIFT); press(f, VK_RSHIFT);
+        f.service->OnKeyUp(f.context.Get(), VK_RSHIFT, 0, &eaten);
+        Check(!eaten, "Mixed Shift keys toggled");
+        press(f, VK_LSHIFT); f.service->OnKillThreadFocus();
+        f.service->OnKeyUp(f.context.Get(), VK_LSHIFT, 0, &eaten); Check(!eaten, "Focus loss retained Shift gesture");
+    }
+    preference(true, "300");
+    { Fixture f(L"", false, false); Fresh(f); press(f, VK_SHIFT, static_cast<LPARAM>(0x36ULL << 16));
+      const auto start = TextServiceTestAccess::shiftStart(*f.service.Get());
+      preference(true, "5000");
+      Check(!TextServiceTestAccess::shiftReady(*f.service.Get(), f.context.Get(), VK_RSHIFT, start + 400),
+            "A setting change extended an active Shift gesture");
+      TextServiceTestAccess::shiftStart(*f.service.Get(), GetTickCount64() - 400);
+      BOOL eaten = TRUE;
+      f.service->OnTestKeyUp(f.context.Get(), VK_SHIFT, static_cast<LPARAM>(0x36ULL << 16), &eaten);
+      Check(!eaten, "Generic right Shift ignored its captured timeout");
+      press(f, VK_RSHIFT);
+      Check(TextServiceTestAccess::shiftReady(*f.service.Get(), f.context.Get(), VK_RSHIFT,
+                TextServiceTestAccess::shiftStart(*f.service.Get()) + 400), "New Shift gesture did not adopt its new timeout");
+      ComPtr<Context> other; other.Attach(new Context(f.document));
+      Check(!TextServiceTestAccess::shiftReady(*f.service.Get(), other.Get(), VK_RSHIFT,
+                TextServiceTestAccess::shiftStart(*f.service.Get())), "Shift gesture crossed contexts"); }
+    preference(false, "unlimited");
+    { Fixture f(L"",false,false); Fresh(f); BOOL eaten = TRUE;
+      f.service->OnTestKeyDown(f.context.Get(), VK_SHIFT, 0, &eaten); Check(!eaten, "Disabled Shift ate test key");
+      f.service->OnKeyDown(f.context.Get(), VK_SHIFT, 0, &eaten);
+      f.service->OnKeyUp(f.context.Get(), VK_SHIFT, 0, &eaten);
+      Check(!eaten && TextServiceTestAccess::chinese(*f.service.Get()), "Disabled Shift switched mode"); }
+    std::cout << "Shift limits, disabled mode, two sides, repeats, chords, focus and four methods passed\n";
+}
+
 void TestCapsLock() {
-    const auto savePreference=[](bool enabled) {
+    const auto savePreference=[](bool enabled, bool shiftFollowsCaps = false) {
         std::ofstream output(LoaderPreferencesPath(),std::ios::binary);
         output << "<plist><dict><key>IgnoreCapsLockInChinese</key><string>"
-               << (enabled ? "true" : "false") << "</string></dict></plist>";
+               << (enabled ? "true" : "false") << "</string><key>ShiftFollowsCapsLock</key><string>"
+               << (shiftFollowsCaps ? "true" : "false") << "</string>"
+               << "<key>PrimaryInputMethod</key><string>SmartMandarin</string></dict></plist>";
     };
     auto caps=Character(L'S'); caps.capsLock=true;
     for (const auto& method : kInputMethods) {
@@ -488,7 +608,65 @@ void TestCapsLock() {
       auto enter=Special(VK_RETURN); enter.capsLock=true;
       Check(TextServiceTestAccess::key(*f.service.Get(),f.context.Get(),enter),"Caps Lock commit rejected");
       Check(f.document->text==L"你好" && !TextServiceTestAccess::engineComposition(*f.service.Get()),"Caps Lock sentence commit failed"); }
-    std::cout << "Caps Lock defaults, four Chinese methods, opt-out, Shift preservation and English case passed\n";
+    for (bool ignore : {false, true}) for (bool follow : {false, true}) {
+        savePreference(ignore, follow);
+        for (const auto& method : kInputMethods) for (bool locked : {false, true}) {
+            for (wchar_t letter : std::wstring(L"ASZ")) {
+                Fixture f(L"",false,false); Fresh(f,method.identifier);
+                auto event=Character(letter); event.shift=true; event.capsLock=locked;
+                Check(TextServiceTestAccess::key(*f.service.Get(),f.context.Get(),event), "Shift/Caps letter rejected");
+                const wchar_t expected=ignore && follow && locked ? letter : letter-L'A'+L'a';
+                Check(f.document->text==std::wstring(1,expected), "Shift literal did not follow Caps lamp or preserve opt-out");
+            }
+            { Fixture f(L"",false,false); Fresh(f,method.identifier);
+              auto event=Character(L'S'); event.capsLock=locked;
+              Check(TextServiceTestAccess::key(*f.service.Get(),f.context.Get(),event), "Unshifted case key rejected");
+              const std::wstring reading=IsTableInputMethod(method.identifier) ? L"尸" : L"ㄋ";
+              Check(f.document->text==(!ignore && locked ? L"s" : reading), "Shift option changed unshifted Chinese input"); }
+            for (bool shifted : {false, true}) {
+                auto event=Character(locked!=shifted ? L'S' : L's'); event.shift=shifted; event.capsLock=locked;
+                { Fixture f(L"",false,false); Fresh(f,method.identifier,false,false);
+                  Check(!TextServiceTestAccess::wants(*f.service.Get(),event), "New Shift option intercepted halfwidth English"); }
+                { Fixture f(L"",false,false); Fresh(f,method.identifier,false,true);
+                  Check(TextServiceTestAccess::key(*f.service.Get(),f.context.Get(),event), "New Shift option rejected English");
+                  Check(f.document->text==(locked!=shifted ? L"Ｓ" : L"ｓ"), "New Shift option changed English Caps/Shift case"); }
+            }
+        }
+    }
+    // The opt-in takes priority over the old Smart-only uppercase preference,
+    // including changes applied to an already open, idle TSF session.
+    { std::ofstream out(SmartMandarinPreferencesPath()); out << "<plist><dict>"
+        "<key>ShiftKeyAlwaysCommitUppercaseCharacters</key><string>true</string></dict></plist>"; }
+    savePreference(true, false);
+    Check(SelectInputMethod("SmartMandarin"),"Select Smart for live Shift case policy");
+    { Fixture f(L"",false,false); Fresh(f);
+      auto event=Character(L'S'); event.shift=true;
+      ComPtr<ITfCompartmentMgr> modeManager; Success(f.serviceManager.As(&modeManager),"Query case test host modes");
+      ComPtr<ITfCompartment> open, conversion;
+      Success(modeManager->GetCompartment(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,&open),"Case test open compartment");
+      Success(modeManager->GetCompartment(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,&conversion),"Case test conversion compartment");
+      VARIANT mode{}; mode.vt=VT_I4; mode.lVal=1; Success(open->SetValue(1,&mode),"Initialize case test open mode");
+      mode.lVal=TF_CONVERSIONMODE_NATIVE; Success(conversion->SetValue(1,&mode),"Initialize case test conversion mode");
+      Check(TextServiceTestAccess::key(*f.service.Get(),f.context.Get(),event) && f.document->text==L"S", "Old uppercase setting lost");
+      savePreference(true, true);
+      const auto* oldCaseEngine=TextServiceTestAccess::engine(*f.service.Get());
+      // requestKey bypasses OnTestKeyDown; exercise the same settings boundary
+      // that the native TSF key callback invokes before it queues a key.
+      f.service->syncInputMethod(); f.context->drainAll();
+      Check(LoadFrontendSettings().shiftFollowsCapsLock,"Live Shift setting was lost during synchronization");
+      const auto boundaryDetail="Live Shift settings boundary did not replace controlled session: observed="+ObservedInputMethod()+
+          " queued="+std::to_string(TextServiceTestAccess::queued(*f.service.Get()));
+      Check(oldCaseEngine!=TextServiceTestAccess::engine(*f.service.Get()),boundaryDetail.c_str());
+      const bool accepted=TextServiceTestAccess::key(*f.service.Get(),f.context.Get(),event);
+      const auto detail="New case option did not override old uppercase setting live: " +
+          OpenVanilla::OVUTF8::FromUTF16(f.document->text) + " method=" + f.service->effectiveInputMethod();
+      Check(accepted && f.document->text==L"Ss", detail.c_str());
+      event.capsLock=true;
+      Check(TextServiceTestAccess::key(*f.service.Get(),f.context.Get(),event) && f.document->text==L"SsS", "Caps lamp on did not uppercase live");
+      savePreference(true, false); event.capsLock=false;
+      f.service->syncInputMethod(); f.context->drainAll();
+      Check(TextServiceTestAccess::key(*f.service.Get(),f.context.Get(),event) && f.document->text==L"SsSS", "Disabling case option did not restore old uppercase setting"); }
+    std::cout << "Caps Lock defaults, four-method Shift lamp matrix, live precedence and English case passed\n";
 }
 class SelectionEdit final : public ITfEditRecord {
 public:
@@ -1281,9 +1459,119 @@ void TestControlledBoundaries() {
     { std::ofstream restore(settings,std::ios::binary); restore<<original; }
     std::cout<<"Controlled named config before activation, same-timestamp content reload and non-primary learning-reset retirement passed\n";
 }
+void TestHostCaretBeforeInput() {
+    // Deliberately do not send OnEndEdit: native hosts need not notify before
+    // the next key. Use the real Windows engine and the ordered edit session.
+    { Fixture f(L"",false,false); Fresh(f); f.context->reuseSelection=true; Type(f,L"su3cl3");
+      f.document->caret=1; Type(f,L"a");
+      Check(f.document->text==L"你ㄇ好" && f.document->caret==2,
+            "Host caret inside composition was overwritten by the old engine cursor"); }
+    { Fixture f(L"",false,false); Fresh(f);
+      f.document->text=L"\U0001F600 "; f.document->caret=3; Type(f,L"su3cl3");
+      f.document->caret=4; Type(f,L"a");
+      Check(f.document->text==L"\U0001F600 你ㄇ好","Host cursor counted committed UTF-16 prefix as readings"); }
+    { Fixture f(L"",false,false); Fresh(f);
+      f.document->text=L"x "; f.document->caret=2; Type(f,L"su3cl3");
+      f.document->caret=0; Type(f,L"a");
+      Check(f.document->text==L"ㄇx 你好" && f.document->caret==1,
+            "Outside host caret received old composition or moved to its tail"); }
+    { Fixture f(L"",false,false); Fresh(f); Type(f,L"su3cl");
+      const auto visible=f.document->text;
+      f.document->caret=0; Type(f,L"a");
+      Check(f.document->text==L"ㄇ"+visible,"Unsafe pending reading was lost or replayed"); }
+    { Fixture f(L"",false,false); Fresh(f); Type(f,L"su3cl3");
+      f.document->text=L"您好"; Type(f,L"a");
+      Check(f.document->text==L"您好ㄇ","External host edit was replaced by stale engine text"); }
+    { Fixture f(L"",false,false); Fresh(f); Type(f,L"su3cl3");
+      Check(TextServiceTestAccess::key(*f.service.Get(),f.context.Get(),Special(VK_DOWN)),"Open candidates before host caret");
+      f.document->caret=1; Type(f,L"2");
+      Check(f.document->text==L"你ㄉ好" && !TextServiceTestAccess::candidateActive(*f.service.Get()),
+            "Host caret movement reused old candidate selection"); }
+    { Fixture f(L"",false,false); Fresh(f); Type(f,L"su3cl3");
+      f.document->failSelection=true; Type(f,L"a");
+      Check(TextServiceTestAccess::retained(*f.service.Get()),"Retain a processed key after host caret rejection");
+      f.document->failSelection=false; Type(f,L"j");
+      Check(f.document->text==L"你好ㄇㄨ","Retry mistook its own failed caret for an external move or replayed a key"); }
+    { Fixture f(L"",false,false); Fresh(f); Type(f,L"su3cl3");
+      f.document->failSelection=true; Type(f,L"a");
+      const auto visible=f.document->text;
+      f.document->caret=0; f.document->failSelection=false; Type(f,L"j");
+      Check(f.document->text==L"ㄨ"+visible && !TextServiceTestAccess::retained(*f.service.Get()),
+            "Pending old result overrode a moved host caret or replayed its accepted key"); }
+    for (bool commit : {false,true}) { Fixture f(L"",false,false); Fresh(f); Type(f,L"su3cl3");
+      f.document->afterWrite=[&] { f.service->OnSetFocus(FALSE); };
+      Type(f,commit ? L"\r" : L"a");
+      Check(!TextServiceTestAccess::retained(*f.service.Get()) &&
+            !TextServiceTestAccess::composition(*f.service.Get()) &&
+            !TextServiceTestAccess::candidateActive(*f.service.Get()),
+            "Reentrant focus loss republished a retired result");
+      auto document=std::make_shared<Document>(); ComPtr<Context> other; other.Attach(new Context(document));
+      Check(TextServiceTestAccess::key(*f.service.Get(),other.Get(),Character(L'j')) && document->text==L"ㄨ",
+            "Reentrant write replayed old text into another context"); }
+    { Fixture f(L"",false,false); Fresh(f); Type(f,L"su3cl3");
+      f.document->afterWrite=[&] { f.context->afterReadSelection=[&] { f.service->Deactivate(); }; };
+      Type(f,L"a");
+      Check(f.document->text==L"你好ㄇ" && f.document->caret==2 &&
+            !TextServiceTestAccess::composition(*f.service.Get()),
+            "Post-write selection query changed the caret after reentrant deactivation"); }
+    std::cout<<"Host caret without OnEndEdit: inside/outside, prefix, pending reading, external edit, candidates and retained results passed\n";
+}
+
+void TestInterruptedReadingResume() {
+    const auto interrupt=[](Fixture& f) {
+        auto* composition=TextServiceTestAccess::composition(*f.service.Get());
+        Check(composition!=nullptr,"Interrupt original composition");
+        Success(composition->EndComposition(1),"Host ends interrupted composition");
+        Success(f.service->OnSetFocus(nullptr,nullptr),"Host leaves original document");
+        Success(TextServiceTestAccess::track(*f.service.Get(),f.context.Get()),"Return original context");
+    };
+    { Fixture f(L"",false,false); Fresh(f); Type(f,L"su3cl"); interrupt(f);
+      auto document=std::make_shared<Document>(); ComPtr<Context> prompt; prompt.Attach(new Context(document));
+      for (auto c:std::wstring(L"su3cl3\r")) Check(TextServiceTestAccess::key(*f.service.Get(),prompt.Get(),Character(c)),"Prompt input");
+      Check(document->text==L"你好" && f.document->text==L"你ㄏㄠ","Prompt mixed original reading");
+      Type(f,L"3");
+      Check(f.document->text==L"你好" && document->text==L"你好","Returned tone failed to resume original engine or duplicated text"); }
+    { Fixture f(L"",false,false); Fresh(f); Type(f,L"su3cl"); interrupt(f);
+      Check(TextServiceTestAccess::key(*f.service.Get(),f.context.Get(),Special(VK_BACK)),"Resume with Backspace");
+      Check(f.document->text==L"你ㄏ","Returned Backspace edited committed text instead of pending reading"); }
+    { Fixture f(L"",false,false); Fresh(f); Type(f,L"su3cl"); interrupt(f);
+      f.document->text=L"你ㄏX"; Type(f,L"3");
+      Check(f.document->text==L"你ㄏXˇ","Resume overwrote externally modified original text"); }
+    { Fixture f(L"",false,false); Fresh(f); Type(f,L"su3cl"); interrupt(f);
+      f.document->caret=0; Type(f,L"3");
+      Check(f.document->text==L"ˇ你ㄏㄠ","Resume followed a changed host caret"); }
+    { Fixture f(L"",false,false); Fresh(f); Type(f,L"su3cl");
+      Success(TextServiceTestAccess::composition(*f.service.Get())->EndComposition(1),"Host finishes without leaving field");
+      Type(f,L"3");
+      Check(f.document->text==L"你ㄏㄠˇ","Ordinary host termination unexpectedly resumed without interruption"); }
+    { Fixture f(L"",false,false); Fresh(f); Type(f,L"su3cl"); interrupt(f);
+      f.service->toggleChineseMode(); f.service->toggleChineseMode(); Type(f,L"3");
+      Check(f.document->text==L"你ㄏㄠˇ","Explicit mode change revived a suspended reading"); }
+    { Fixture f(L"",false,false); Fresh(f); Type(f,L"su3cl"); interrupt(f);
+      f.context->afterStart=[&] { f.service->OnSetFocus(FALSE); };
+      TextServiceTestAccess::key(*f.service.Get(),f.context.Get(),Character(L'3'));
+      Check(f.document->text==L"你ㄏㄠ" && !TextServiceTestAccess::composition(*f.service.Get()),
+            "Reentrant resume start republished a cancelled composition"); }
+    { Fixture f(L"",false,false); Fresh(f); Type(f,L"su3cl"); interrupt(f);
+      f.context->afterReadSelection=[&] { f.service->Deactivate(); };
+      TextServiceTestAccess::key(*f.service.Get(),f.context.Get(),Character(L'3'));
+      Check(f.document->text==L"你ㄏㄠ" && !TextServiceTestAccess::composition(*f.service.Get()) &&
+            !TextServiceTestAccess::retained(*f.service.Get()),
+            "Reentrant selection query reused a retired suspended input"); }
+    { Fixture f(L"",false,false); Fresh(f); Type(f,L"su3cl");
+      f.context->afterStatus=[&] { f.service->Deactivate(); };
+      Success(TextServiceTestAccess::composition(*f.service.Get())->EndComposition(1),"Reentrant suspension status");
+      Check(f.document->text==L"你ㄏㄠ" && !TextServiceTestAccess::composition(*f.service.Get()) &&
+            !TextServiceTestAccess::engineComposition(*f.service.Get()),
+            "Suspension query resurrected an engine after deactivation"); }
+    std::cout<<"Interrupted reading: isolated prompt, returned tone/Backspace, changed text/caret, explicit termination/mode passed\n";
+}
+
 void TestOrderedInput() {
     const auto profile=std::filesystem::current_path()/"LayoutTestProfiles"/std::to_string(GetCurrentProcessId());
     SetEnvironmentVariableW(L"KEYKEY_TSF_TEST_PROFILE_DIR",profile.c_str());
+    TestHostCaretBeforeInput();
+    TestInterruptedReadingResume();
     { Fixture f(L"",false,false); Fresh(f);
       f.context->rejectComposition=true;
       Check(!TextServiceTestAccess::key(*f.service.Get(),f.context.Get(),Character(L'1')),"Refused StartComposition must leave sync key uneaten");
@@ -1691,6 +1979,13 @@ int main(int argc,char** argv) {
             std::filesystem::create_directories(profile);
             SetEnvironmentVariableW(L"KEYKEY_TSF_TEST_PROFILE_DIR",profile.c_str());
             TestSymbolReopen(); return 0;
+        }
+        if (argc==2 && std::string(argv[1])=="--shift-toggle") {
+            const auto profile=std::filesystem::temp_directory_path()/("keykey-shift-"+std::to_string(GetCurrentProcessId()));
+            std::filesystem::create_directories(profile);
+            SetEnvironmentVariableW(L"KEYKEY_TSF_TEST_PROFILE_DIR",profile.c_str());
+            try { TestShiftToggle(); } catch (...) { std::filesystem::remove_all(profile); throw; }
+            std::filesystem::remove_all(profile); return 0;
         }
         if (argc==2 && std::string(argv[1])=="--caps-lock") {
             const auto profile=std::filesystem::current_path()/"LayoutTestProfiles"/

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run production composition, candidate, and function-button rendering in UIKit.
+"""Run production strips, keycaps, and resized keyboard typography in UIKit.
 
 Requires an explicitly selected, booted iOS Simulator and the pinned Rust
 toolchain. No product app, keyboard preference, or Xcode project is changed. Source declarations are read
@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 import plistlib
 import platform
+import shutil
 import subprocess
 import tempfile
 import uuid
@@ -429,7 +430,7 @@ def execute(source: Path, output: Path, device: str, core_archive: Path, archite
                  "@MainActor\n" + declaration(button_text, "private enum KeyboardKeyTypography {"),
                  "@MainActor\n" + declaration(button_text, "private enum KeyboardTextFitting {"),
                  "@MainActor\n" + declaration(button_text, "private final class KeyboardStripButton:"),
-                 "@MainActor\n" + declaration(button_text, "private final class KeyboardKeyButton:")]
+                 "@MainActor\n" + declaration(button_text, "final class KeyboardKeyButton:")]
     token = str(uuid.uuid4())
     generated = "import CGuanyinma\nimport UIKit\n" + "\n\n".join(extracted) + "\nlet RUN_TOKEN = " + json.dumps(token) + "\nlet RENDER_SETTLE_MS = 350\n" + SWIFT_TESTS
     swift = output / "StripRendering.swift"
@@ -473,17 +474,526 @@ def execute(source: Path, output: Path, device: str, core_archive: Path, archite
     return report
 
 
+
+STATUS_TESTS = r"""
+@MainActor
+private final class StatusChecks {
+    let container: UIView
+    init(_ container: UIView) { self.container = container }
+    func descendants(_ view: UIView) -> [UIView] { view.subviews.flatMap { [$0] + descendants($0) } }
+    func visible(_ view: UIView) -> Bool {
+        var next: UIView? = view
+        while let current = next { if current.isHidden || current.alpha == 0 { return false }; next = current.superview }
+        return view.window != nil && !view.bounds.isEmpty
+    }
+    func run() async -> [[String:Any]] {
+        var results = [[String:Any]]()
+        let now=Date(timeIntervalSince1970:2_000_000_000)
+        for profile in KeyboardLayoutProfile.available {
+            for landscape in [false,true] {
+                let keyboard=KeyboardView(needsInputModeSwitch:false,layoutProfile:profile)
+                let orientation: KeyboardLayoutProfile.Orientation=landscape ? .landscape : .portrait
+                let metrics=profile.metrics(compactHeight:landscape,isPad:false,regularWidth:false)
+                keyboard.setLayoutOrientation(orientation);keyboard.setMetrics(metrics)
+                keyboard.frame=CGRect(x:0,y:50,width:landscape ? 874:430,height:metrics.contentHeight)
+                container.addSubview(keyboard)
+                var state=KeyboardView.State()
+                let scenarios=["cold-english","smart-idle-before30","smart-idle-after30","smart-active","smart-pending","smart-candidates","english-after-smart","uppercase","numbers","smart-idle-paid","traditional","cangjie","simplex"]
+                for name in scenarios {
+                    state=KeyboardView.State()
+                    state.mode = name.contains("english") || name == "uppercase" ? .english : name == "numbers" ? .number : .bopomofo
+                    if name == "traditional" { state.chineseInputMethod = .traditional }
+                    if name == "cangjie" { state.chineseInputMethod = .cangjie }
+                    if name == "simplex" { state.chineseInputMethod = .simplex }
+                    state.smartMode=state.mode == .bopomofo && state.chineseInputMethod == .smart
+                    state.shifted=name == "uppercase"
+                    state.supportPromptVisible=SupporterState.shouldShowSupportPrompt(firstUse:now.addingTimeInterval(-Double(["smart-idle-before30","smart-pending"].contains(name) ? 29:31)*86400),now:now,supporter:name == "smart-idle-paid")
+                    if ["smart-active","smart-candidates"].contains(name) { state.reading="你";state.smartCells=["你"];state.smartEditableCount=1 }
+                    if name == "smart-pending" { state.pendingSmartReading="ㄑ" }
+                    if name == "smart-candidates" { state.candidates=["你","妳"] }
+                    keyboard.apply(state,force:true);keyboard.setNeedsLayout();keyboard.layoutIfNeeded()
+                    try? await Task.sleep(for:.milliseconds(40))
+                    let views=descendants(keyboard)
+                    let labels=views.compactMap{$0 as? UILabel}.filter{visible($0)}
+                    let keys=views.compactMap{$0 as? KeyboardKeyButton}.filter{$0.usesGlyphLabels && visible($0)}
+                    let firstFrame=keys.map{$0.convert($0.bounds,to:keyboard)}.min{$0.minY<$1.minY}!
+                    var failures=[String]()
+                    let idle=name.contains("idle")
+                    let buttons=views.compactMap{$0 as? UIButton}.filter{visible($0)}
+                    let modeWords=labels.filter{["標準","注音"].contains($0.text ?? "")}
+                    if idle {
+                        var cells=[CGRect]()
+                        for word in ["標準","注音"] {
+                            let wordLabels=modeWords.filter{$0.text==word}
+                            if wordLabels.isEmpty { failures.append("Missing mode cell: \(word)") }
+                            if let label=wordLabels.first, let cell=buttons.first(where:{
+                                $0.accessibilityIdentifier?.hasPrefix("keyboard.smart-cell.") == true && $0.accessibilityLabel == word
+                            }) {
+                                let bounds=cell.convert(cell.bounds,to:keyboard)
+                                cells.append(bounds)
+                                if !bounds.insetBy(dx:-1,dy:-1).contains(label.convert(label.bounds,to:keyboard)) { failures.append("Mode text crosses cell") }
+                                if cell.isEnabled { failures.append("Mode hint is selectable") }
+                                if bounds.maxY > firstFrame.minY+1 { failures.append("Mode cell is below first key row") }
+                            } else { failures.append("Mode hint is not in an original cell: \(word)") }
+                        }
+                        if cells.count == 2 && cells[0].maxX > cells[1].minX+1 { failures.append("Mode cells overlap") }
+                    } else if !modeWords.isEmpty { failures.append("Mode hint overlaps input or another mode") }
+                    if !state.smartMode {
+                        let hint=state.chineseInputMethod.isTable && state.mode == .bopomofo
+                            ? state.chineseInputMethod.displayName
+                            : KeyboardLayout.statusText(reading:"",mode:state.mode,shifted:state.shifted,temporaryEnglish:false)
+                        let hints=labels.filter{($0.text ?? "").contains(hint)}
+                        if hints.isEmpty { failures.append("Missing idle/mode status: \(hint)") }
+                        for label in hints where label.convert(label.bounds,to:keyboard).maxY > firstFrame.minY+1 { failures.append("Status is below first key row") }
+                    }
+                    let prompts=labels.filter{["歡迎","付費","支持"].contains($0.text ?? "")}
+                    if name == "smart-idle-after30" {
+                        for (offset,word) in ["歡迎","付費","支持"].enumerated() {
+                            if !prompts.contains(where:{$0.text==word}) { failures.append("Missing prompt: \(word)") }
+                            let cellCount=profile.compositionCellCount
+                            if !buttons.contains(where:{
+                                $0.accessibilityIdentifier == "keyboard.smart-cell.\(cellCount-2+offset)" && $0.accessibilityLabel == word && !$0.isEnabled
+                            }) { failures.append("Support prompt is not in its original last-three cell") }
+                        }
+                        if labels.contains(where:{($0.text ?? "").contains("歡迎付費支持")}) { failures.append("Support prompt moved out of its cells") }
+                    } else if !prompts.isEmpty { failures.append("Support prompt overlaps active/early/paid state") }
+                    if profile.id == "standard" && !landscape && ["smart-idle-before30","smart-idle-after30"].contains(name) {
+                        let image=UIGraphicsImageRenderer(bounds:keyboard.bounds).image{keyboard.layer.render(in:$0.cgContext)}
+                        let directory=FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0]
+                        try? image.pngData()?.write(to:directory.appendingPathComponent(name+".png"))
+                    }
+                    if name == "smart-pending" && !labels.contains(where:{$0.text=="ㄑ"}) { failures.append("Pending phonetic not visible") }
+                    results.append(["profile":profile.id,"landscape":landscape,"scenario":name,"passed":failures.isEmpty,"failures":failures,"visibleText":labels.compactMap(\.text),"firstKeyY":firstFrame.minY])
+                }
+                keyboard.removeFromSuperview()
+            }
+        }
+        return results
+    }
+}
+@main
+private final class StatusApplication: UIResponder, UIApplicationDelegate {
+    var window:UIWindow?
+    func application(_ application:UIApplication,didFinishLaunchingWithOptions options:[UIApplication.LaunchOptionsKey:Any]?) -> Bool {
+        let controller=UIViewController();let window=UIWindow(frame:UIScreen.main.bounds);window.rootViewController=controller;window.makeKeyAndVisible();self.window=window
+        Task { @MainActor in
+            let cases=await StatusChecks(controller.view).run()
+            let count=cases.filter{$0["passed"] as? Bool != true}.count
+            let report:[String:Any]=["runToken":RUN_TOKEN,"cases":cases,"caseCount":cases.count,"failedCount":count]
+            let directory=FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0]
+            try! JSONSerialization.data(withJSONObject:report,options:[.prettyPrinted,.sortedKeys]).write(to:directory.appendingPathComponent("layout-rendering-report.json"))
+            exit(count == 0 ? 0:1)
+        }
+        return true
+    }
+}
+
+"""
+
+LAYOUT_TESTS = r"""
+@MainActor
+private final class KeyboardLayoutChecks {
+    let container: UIView
+    init(container: UIView) { self.container = container }
+
+    func descendants<T: UIView>(_ view: UIView, of type: T.Type) -> [T] {
+        view.subviews.flatMap { child in
+            ((child as? T).map { [$0] } ?? [])
+                + descendants(child, of: type)
+        }
+    }
+
+    func run() async -> [[String: Any]] {
+        var results = [[String: Any]]()
+        let profiles: [KeyboardLayoutProfile] = [.standard, .aligned, .alignedSplit]
+        // Resize the real production view through phone rotation, tablet
+        // rotation, and narrow/wide inner-display transitions. This checks
+        // UIKit layout consumption, not an input-host orientation callback.
+        let displays: [(String, CGFloat, CGFloat, Bool)] = [
+            ("phone", 402, 874, false), ("tablet", 810, 1080, true),
+            ("wide-phone", 466, 1050, true)
+        ]
+        for profile in profiles {
+            for font in KeyboardKeyFontSize.allCases {
+                for (display, portraitWidth, landscapeWidth, regularHeight) in displays {
+                    let keyboard = KeyboardView(needsInputModeSwitch: false,
+                        layoutProfile: profile, fontSize: font)
+                    var state = KeyboardView.State()
+                    state.smartMode = true
+                    state.smartCells = ["你", "好"]
+                    state.smartEditableCount = 2
+                    keyboard.apply(state, force: true)
+                    container.addSubview(keyboard)
+                    for (index, landscape) in [false, true, false].enumerated() {
+                        let orientation: KeyboardLayoutProfile.Orientation = landscape ? .landscape : .portrait
+                        let metrics = profile.metrics(compactHeight: landscape && !regularHeight,
+                            isPad: display == "tablet", regularWidth: regularHeight)
+                        keyboard.setLayoutOrientation(orientation)
+                        keyboard.setMetrics(metrics)
+                        keyboard.frame = CGRect(x: 0, y: 100,
+                            width: landscape ? landscapeWidth : portraitWidth,
+                            height: metrics.contentHeight)
+                        keyboard.setNeedsLayout()
+                        keyboard.layoutIfNeeded()
+                        if index == 0 {
+                            // Start from a settled keyboard, matching the
+                            // already-visible view before a real rotation.
+                            keyboard.setNeedsLayout()
+                            keyboard.layoutIfNeeded()
+                        }
+                        try? await Task.sleep(for: .milliseconds(50))
+                        for gap in [0.0, 60.0, 0.0] {
+                            keyboard.setBottomGap(gap)
+                            // Observe native constraint-driven descendant layout,
+                            // without explicitly invalidating the outer keyboard.
+                            try? await Task.sleep(for: .milliseconds(100))
+                        let keys = descendants(keyboard, of: KeyboardKeyButton.self)
+                        let reference = keys.first { $0.accessibilityIdentifier == "b" }!
+                        let endpoints = KeyboardKeyTypography.endpoints(in: reference.bounds.size,
+                            capInset: reference.capInset)
+                        let expected = font.keyPointSize(normal: endpoints.normal, largeFit: endpoints.full)
+                        let actual = reference.glyph.font.pointSize / reference.glyphScale
+                        var failures = [String]()
+                        if abs(actual - expected) > 0.01 {
+                            failures.append("Final key bounds require \(expected)pt; rendered \(actual)pt")
+                        }
+                        if reference.bounds.width <= 0 || reference.bounds.height <= 0 {
+                            failures.append("Reference key has no final layout")
+                        }
+                        for button in keys where !button.isHidden {
+                            if button.frame.minY < -0.01 || button.frame.maxY > button.superview!.bounds.height + 0.01 {
+                                failures.append("Key exceeds its final row: \(button.accessibilityIdentifier ?? "?")")
+                            }
+                        }
+                        results.append(["role": "keyboard-layout-typography", "display": display,
+                            "profile": profile.id, "font": String(describing: font), "step": index, "bottomGap": gap,
+                            "landscape": landscape, "keyWidth": reference.bounds.width,
+                            "keyHeight": reference.bounds.height, "expectedPointSize": expected,
+                            "actualPointSize": actual, "passed": failures.isEmpty, "failures": failures])
+                        }
+                    }
+                    let reference = descendants(keyboard, of: KeyboardKeyButton.self)
+                        .first { $0.accessibilityIdentifier == "b" }!
+                    let originalFrame = keyboard.frame
+                    let frozenPointSize = reference.glyph.font.pointSize
+                    keyboard.setHeightDragPreview(true)
+                    keyboard.setBottomGap(60)
+                    keyboard.frame.size.height += 30
+                    try? await Task.sleep(for: .milliseconds(100))
+                    var hidden = false
+                    var ancestor: UIView? = reference
+                    while let view = ancestor {
+                        hidden = hidden || view.isHidden
+                        ancestor = view.superview
+                    }
+                    var frozenFailures = [String]()
+                    if !hidden { frozenFailures.append("Keycaps remained visible during height drag") }
+                    if abs(reference.glyph.font.pointSize - frozenPointSize) > 0.01 {
+                        frozenFailures.append("Hidden drag preview recalculated key typography")
+                    }
+                    results.append(["role": "height-drag-typography", "display": display,
+                        "profile": profile.id, "font": String(describing: font), "phase": "suspended",
+                        "passed": frozenFailures.isEmpty, "failures": frozenFailures])
+                    keyboard.setHeightDragPreview(false)
+                    keyboard.setBottomGap(0)
+                    keyboard.frame = originalFrame
+                    try? await Task.sleep(for: .milliseconds(100))
+                    let endpoints = KeyboardKeyTypography.endpoints(in: reference.bounds.size,
+                        capInset: reference.capInset)
+                    let expected = font.keyPointSize(normal: endpoints.normal, largeFit: endpoints.full)
+                    let actual = reference.glyph.font.pointSize / reference.glyphScale
+                    var resumedFailures = [String]()
+                    if abs(actual - expected) > 0.01 {
+                        resumedFailures.append("Released preview requires \(expected)pt; rendered \(actual)pt")
+                    }
+                    if keyboard.subviews.contains(where: \.isHidden) {
+                        resumedFailures.append("Keycap subtree stayed hidden after releasing height drag")
+                    }
+                    results.append(["role": "height-drag-typography", "display": display,
+                        "profile": profile.id, "font": String(describing: font), "phase": "resumed",
+                        "expectedPointSize": expected, "actualPointSize": actual,
+                        "passed": resumedFailures.isEmpty, "failures": resumedFailures])
+                    keyboard.removeFromSuperview()
+                }
+            }
+        }
+        return results
+    }
+}
+
+@main
+private final class LayoutRenderingApplication: UIResponder, UIApplicationDelegate {
+    var window: UIWindow?
+    func application(_ application: UIApplication,
+                     didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+        let controller = UIViewController()
+        let window = UIWindow(frame: UIScreen.main.bounds)
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        self.window = window
+        Task { @MainActor in
+            let cases = await KeyboardLayoutChecks(container: controller.view).run()
+            let failures = cases.filter { $0["passed"] as? Bool != true }.count
+            let report: [String: Any] = ["runToken": RUN_TOKEN, "cases": cases,
+                "caseCount": cases.count, "failedCount": failures,
+                "systemVersion": UIDevice.current.systemVersion,
+                "scope": "Production KeyboardView final UIKit row bounds, UIFont, and suspended height-drag previews; no input-host integration"]
+            let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("layout-rendering-report.json")
+            do {
+                try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
+                    .write(to: url, options: .atomic)
+                exit(failures == 0 ? 0 : 1)
+            } catch { exit(2) }
+        }
+        return true
+    }
+}
+"""
+
+
+
+NUMERIC_TESTS = r"""
+@MainActor
+private final class NumericDelegate: KeyboardViewDelegate {
+    var events = [String]()
+    func keyboardView(_ view: KeyboardView, didPress key: String) { events.append(key) }
+    func keyboardView(_ view: KeyboardView, didSelectCandidateAt index: Int) {}
+    func keyboardView(_ view: KeyboardView, didSelectSmartCellAt index: Int) {}
+    func keyboardView(_ view: KeyboardView, didChangePageBy delta: Int) {}
+}
+private extension KeyboardView {
+    func verifyNumeric(container: UIView, computer: Bool, display: String) async -> [[String: Any]] {
+        var state = State(); state.mode = .number
+        apply(state, force: true); layoutIfNeeded()
+        let original = keyViews.flatMap { $0.map(\.button) }
+        let controls = functionButtons.map(\.button).filter { $0.superview != nil && !$0.isHidden }
+            + [keyViews.last!.last!.button]
+        let frames = controls.map { $0.convert($0.bounds, to: self) }
+        func pixels(_ button: UIView) -> Data? {
+            UIGraphicsImageRenderer(bounds: button.bounds).image { button.layer.render(in: $0.cgContext) }.pngData()
+        }
+        let caps = controls.map(pixels)
+        let delegate = NumericDelegate(); self.delegate = delegate
+        var cases = [[String: Any]]()
+        for shifted in [false, true] {
+            state.shifted = shifted; apply(state)
+            setNumericKeypad(true, computer: computer); setNeedsLayout(); layoutIfNeeded()
+            try? await Task.sleep(for: .milliseconds(60))
+            layoutIfNeeded()
+            var errors = [String]()
+            for (index, button) in controls.enumerated() {
+                if button.isHidden || button.convert(button.bounds, to: self) != frames[index] {
+                    errors.append("Original control moved or hidden: \(button.accessibilityIdentifier ?? "")")
+                }
+                if pixels(button) != caps[index] { errors.append("Original control pixels changed: \(button.accessibilityIdentifier ?? "")") }
+            }
+            let actual = numericKeypadView.convert(numericKeypadView.bounds, to: keyboardContent)
+            let firstRow = keyRows.first!.convert(keyRows.first!.bounds, to: keyboardContent)
+            let lastRow = keyRows.last!.convert(keyRows.last!.bounds, to: keyboardContent)
+            if abs(actual.minY-firstRow.minY)>0.01 || abs(actual.maxY-lastRow.maxY)>0.01 {
+                errors.append("Numeric overlay must stay within the original four rows")
+            }
+            let modeButton = functionButtons.first { $0.key == "MODE" }!.button
+            let modePoint = modeButton.convert(CGPoint(x:modeButton.bounds.midX,y:modeButton.bounds.midY),to:keyboardContent)
+            if keyboardContent.hitTest(modePoint,with:nil) !== modeButton {
+                errors.append("Numeric overlay intercepted the original mode key")
+            }
+            let buttons = numericKeypadView.subviews.compactMap { $0 as? KeyboardKeyButton }
+            let isSplit = layoutProfile.splitGeometry != nil
+            let expectedCount = isSplit ? 31 : 27
+            if buttons.count != expectedCount { errors.append("Expected \(expectedCount) numeric keys, got \(buttons.count)") }
+            if isSplit {
+                let half = (numericKeypadView.bounds.width - min(80, numericKeypadView.bounds.width * 0.1)) / 2
+                let right = numericKeypadView.bounds.width - half
+                for (row, value) in ["，","。","、","？"].enumerated() {
+                    guard let button = buttons.first(where: { $0.accessibilityIdentifier == value }) else {
+                        errors.append("Missing full-width punctuation: \(value)"); continue
+                    }
+                    if button.keycap.backgroundColor != keyViews.last!.last!.button.keycap.backgroundColor {
+                        errors.append("Full-width punctuation must use the system-key background")
+                    }
+                    if abs(button.frame.minX-right)>0.01 { errors.append("Punctuation must be the first right column") }
+                    if abs(button.frame.minY-Double(row)*(numericKeypadView.bounds.height+layoutProfile.keySpacing)/4)>0.01 {
+                        errors.append("Punctuation must follow the four rows")
+                    }
+                    delegate.events=[]; button.sendActions(for:.touchUpInside)
+                    if delegate.events != [value] { errors.append("Wrong full-width punctuation action") }
+                }
+                for button in buttons {
+                    if button.frame.minX < right-0.01 && button.frame.maxX > half+0.01 { errors.append("Key crosses the original centre gap") }
+                    if "0123456789.=".contains(button.accessibilityIdentifier ?? "?") && button.frame.maxX > half+0.01 {
+                        errors.append("Numeric input must stay on the left")
+                    }
+                }
+                if numericKeypadView.point(inside:CGPoint(x:numericKeypadView.bounds.midX,y:numericKeypadView.bounds.midY),with:nil) {
+                    errors.append("Centre gap must not accept a key")
+                }
+            }
+            let expected = shifted ? ["&","|","{","}",";","^","\"","'","\\","@","_"]
+                : ["(",")","<",">",":","?","~","!","$","#","%"]
+            for action in expected + ["0","1","7","/","*","-",".","=","+"] {
+                guard let button = buttons.first(where: { $0.accessibilityIdentifier == action }) else {
+                    errors.append("Missing \(action)"); continue
+                }
+                delegate.events = []; button.sendActions(for: .touchUpInside)
+                if delegate.events != [action] { errors.append("Wrong action: \(action)") }
+            }
+            let bottomOrder = computer ? ["0",".","="] : [".","0","="]
+            let bottomButtons = buttons.filter { bottomOrder.contains($0.accessibilityIdentifier ?? "") }
+                .sorted { $0.frame.minX < $1.frame.minX }
+            if bottomButtons.map(\.accessibilityIdentifier) != bottomOrder.map(Optional.some) {
+                errors.append("Wrong bottom numeric order")
+            }
+            let digit = buttons.first { $0.accessibilityIdentifier == "1" }!
+            let narrow = buttons.first { $0.accessibilityIdentifier == expected[0] }!
+            if abs(digit.frame.width - narrow.frame.width * 2 - layoutProfile.keySpacing) > 0.01 {
+                errors.append("Digit is not two columns")
+            }
+            for button in buttons where "0123456789/*-.=+".contains(button.accessibilityIdentifier ?? "?") {
+                if abs(button.frame.width-digit.frame.width)>0.01 { errors.append("Unequal wide key") }
+                if abs(button.glyph.font.pointSize - keyViews.last!.last!.button.glyph.font.pointSize)>0.01 {
+                    errors.append("Numeric key did not retain the original font size")
+                }
+            }
+            let seven = buttons.first { $0.accessibilityIdentifier == "7" }!
+            if computer ? seven.frame.minY >= digit.frame.minY : digit.frame.minY >= seven.frame.minY { errors.append("Wrong numeric order") }
+            let system = keyViews.last!.last!.button
+            let systemRect = system.convert(system.bounds, to: numericKeypadView)
+            if numericKeypadView.point(inside: CGPoint(x:systemRect.midX,y:systemRect.midY), with:nil) { errors.append("Numeric view covers original system key") }
+            if ["aligned", "aligned-split"].contains(layoutProfile.id) && layoutOrientation == .portrait && deleteShiftPosition == .leftOfEnter {
+                let image=UIGraphicsImageRenderer(bounds:bounds).image { layer.render(in:$0.cgContext) }
+                let dir=FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0]
+                let prefix = isSplit ? "split-numeric" : "numeric"
+                try? image.pngData()?.write(to:dir.appendingPathComponent("\(prefix)-\(computer ? "computer" : "phone")-\(shifted ? "shift" : "base").png"))
+            }
+            cases.append(["display":display,"computer":computer,"shifted":shifted,"passed":errors.isEmpty,"failures":errors])
+        }
+        setNumericKeypad(false, computer:computer); state.shifted=false; apply(state); layoutIfNeeded()
+        if original.contains(where: \.isHidden) { cases.append(["display":display,"passed":false,"failures":["Legacy keys stayed hidden"]]) }
+        return cases
+    }
+}
+@main
+private final class NumericApplication: UIResponder, UIApplicationDelegate {
+    var window: UIWindow?
+    func application(_ application:UIApplication,didFinishLaunchingWithOptions options:[UIApplication.LaunchOptionsKey:Any]?) -> Bool {
+        let controller=UIViewController(); let window=UIWindow(frame:UIScreen.main.bounds)
+        window.rootViewController=controller; window.makeKeyAndVisible(); self.window=window
+        Task { @MainActor in
+            var cases=[[String:Any]]()
+            for profile in KeyboardLayoutProfile.available {
+                for orientation in [KeyboardLayoutProfile.Orientation.portrait,.landscape] {
+                    for position in KeyboardDeleteShiftPosition.allCases {
+                        for computer in [true,false] {
+                            let view=KeyboardView(needsInputModeSwitch:true,layoutProfile:profile,deleteShiftPosition:position)
+                            view.frame=CGRect(x:0,y:0,width:orientation == .portrait ? 430 : 844,height:orientation == .portrait ? 330 : 230)
+                            controller.view.addSubview(view); view.setLayoutOrientation(orientation)
+                            cases += await view.verifyNumeric(container:controller.view,computer:computer,display:"\(profile.id)/\(orientation)/\(position)")
+                            view.removeFromSuperview()
+                        }
+                    }
+                }
+            }
+            let report:[String:Any]=["runToken":RUN_TOKEN,"caseCount":cases.count,"failedCount":cases.filter{$0["passed"] as? Bool != true}.count,"cases":cases]
+            let path=FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("layout-rendering-report.json")
+            try! JSONSerialization.data(withJSONObject:report,options:[.prettyPrinted,.sortedKeys]).write(to:path)
+            exit(report["failedCount"] as! Int == 0 ? 0 : 1)
+        }
+        return true
+    }
+}
+"""
+
+def execute_layout(source: Path, output: Path, device: str | None, core_archive: Path,
+                   architecture: str, compile_only: bool = False, status_only: bool = False, numeric_only: bool = False) -> dict:
+    """Compile the entire production view, not a second layout implementation."""
+    output.mkdir(parents=True, exist_ok=True)
+    sdk = run("xcrun", "--sdk", "iphonesimulator", "--show-sdk-path", capture_output=True).stdout.strip()
+    target = f"{architecture}-apple-ios17.0-simulator"
+    engine_sources = sorted((IOS / "KeyKeyEngine/Sources/KeyKeyEngine").glob("*.swift"))
+    engine_object = output / "KeyKeyEngine.o"
+    module = output / "KeyKeyEngine.swiftmodule"
+    with (output / "engine-compile.log").open("w") as log:
+        run("xcrun", "--sdk", "iphonesimulator", "swiftc", "-sdk", sdk, "-target", target,
+            "-swift-version", "6", "-module-name", "KeyKeyEngine", "-parse-as-library",
+            "-emit-module", "-emit-module-path", str(module), "-emit-object", "-whole-module-optimization",
+            "-module-cache-path", str(output / "ModuleCache"), "-I", str(C_MODULE),
+            *map(str, engine_sources), "-o", str(engine_object), stdout=log, stderr=subprocess.STDOUT)
+    token = str(uuid.uuid4())
+    support_sources = [IOS / "Keyboard/Palette.swift", IOS / "Keyboard/EnterGlyph.swift"]
+    if "NumericKeypadView" in source.read_text():
+        support_sources.append(IOS / "Keyboard/NumericKeypadView.swift")
+    swift = output / "KeyboardLayoutRendering.swift"
+    swift.write_text(source.read_text() + "\n" + "\n".join(path.read_text() for path in support_sources)
+                     + "\nlet RUN_TOKEN = " + json.dumps(token) + "\n" + (NUMERIC_TESTS if numeric_only else STATUS_TESTS if status_only else LAYOUT_TESTS))
+    app = output / "KeyKeyLayoutRenderingTests.app"
+    app.mkdir(exist_ok=True)
+    executable = app / "KeyKeyLayoutRenderingTests"
+    with (output / "compile.log").open("w") as log:
+        run("xcrun", "--sdk", "iphonesimulator", "swiftc", "-sdk", sdk, "-target", target,
+            "-swift-version", "6", "-module-cache-path", str(output / "ModuleCache"), "-parse-as-library",
+            "-I", str(output), "-I", str(C_MODULE), str(swift), str(engine_object), str(core_archive),
+            "-lsqlite3", "-liconv", "-framework", "UIKit", "-o", str(executable),
+            stdout=log, stderr=subprocess.STDOUT)
+    identifier = BUNDLE_ID + ".layout"
+    (app / "Info.plist").write_bytes(plistlib.dumps({
+        "CFBundleIdentifier": identifier, "CFBundleName": "KeyKeyLayoutRenderingTests",
+        "CFBundleExecutable": executable.name, "CFBundlePackageType": "APPL",
+        "CFBundleVersion": "1", "CFBundleShortVersionString": "1.0",
+        "MinimumOSVersion": "17.0", "LSRequiresIPhoneOS": True,
+        "UILaunchScreen": {}, "UIUserInterfaceStyle": "Light"
+    }))
+    run("codesign", "--force", "--sign", "-", str(app), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    metadata = {"source": str(source), "sourceSHA256": hashlib.sha256(source.read_bytes()).hexdigest(),
+        "generatedSHA256": hashlib.sha256(swift.read_bytes()).hexdigest(),
+        "executableSHA256": hashlib.sha256(executable.read_bytes()).hexdigest(), "sdk": sdk,
+        "supportSourceSHA256": {str(path): hashlib.sha256(path.read_bytes()).hexdigest()
+                                for path in support_sources + engine_sources},
+        "runnerSHA256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
+    if compile_only:
+        metadata.update({"compiledOnly": True, "scope": "Build evidence only; UIKit runtime not executed"})
+        (output / "build-report.json").write_text(json.dumps(metadata, indent=2) + "\n")
+        return metadata
+    run("xcrun", "simctl", "install", device, str(app))
+    with (output / "runtime.log").open("w") as log:
+        launched = subprocess.run(["xcrun", "simctl", "launch", "--console", "--terminate-running-process",
+            device, identifier], text=True, stdout=log, stderr=subprocess.STDOUT, timeout=300)
+    container = Path(run("xcrun", "simctl", "get_app_container", device, identifier, "data", capture_output=True).stdout.strip())
+    report = json.loads((container / "Documents/layout-rendering-report.json").read_text())
+    if numeric_only:
+        for name in ["numeric-computer-base.png", "numeric-computer-shift.png", "numeric-phone-base.png", "numeric-phone-shift.png",
+                     "split-numeric-computer-base.png", "split-numeric-computer-shift.png", "split-numeric-phone-base.png", "split-numeric-phone-shift.png"]:
+            image = container / "Documents" / name
+            if image.exists():
+                shutil.copy2(image, output / name)
+    if status_only:
+        for name in ["smart-idle-before30.png", "smart-idle-after30.png"]:
+            image = container / "Documents" / name
+            if image.exists():
+                shutil.copy2(image, output / name)
+    if report["runToken"] != token:
+        raise RuntimeError("Simulator returned a layout report from an earlier run")
+    report.update(metadata | {"device": device, "simctlExitCode": launched.returncode})
+    (output / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    print(f"{source.name}: {report['caseCount']} full-view layout cases, {report['failedCount']} failed")
+    return report
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--device", required=True, help="Explicit booted iOS Simulator UDID (not a real device)")
+    parser.add_argument("--device", help="Explicit booted iOS Simulator UDID (not a real device)")
+    parser.add_argument("--status-only", action="store_true", help="Only native mode-status order, empty Chinese hint and supporter prompt transitions")
+    parser.add_argument("--numeric-only", action="store_true", help="Only four-row numeric pages and original control/frame/font/pixel preservation")
+    parser.add_argument("--compile-only", action="store_true", help="Compile the production full-view regression without booting or accessing Simulator")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--negative-control", type=Path, help="Optional pre-fix KeyboardView.swift; must fail")
     args = parser.parse_args()
     output = args.output or Path(tempfile.mkdtemp(prefix="keykey-strip-rendering-"))
-    devices = json.loads(run("xcrun", "simctl", "list", "devices", "available", "--json", capture_output=True).stdout)
-    matches = [item for group in devices["devices"].values() for item in group if item["udid"] == args.device]
-    if len(matches) != 1 or matches[0]["state"] != "Booted":
-        parser.error("--device must identify one already booted, available Simulator")
+    if not args.compile_only:
+        devices = json.loads(run("xcrun", "simctl", "list", "devices", "available", "--json", capture_output=True).stdout)
+        matches = [item for group in devices["devices"].values() for item in group if item["udid"] == args.device]
+        if len(matches) != 1 or matches[0]["state"] != "Booted":
+            parser.error("--device must identify one already booted, available Simulator")
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     core_output = output / "Guanyinma"
@@ -492,13 +1002,35 @@ def main() -> int:
         run("env", "PLATFORM_NAME=iphonesimulator", f"ARCHS={architecture}",
             f"GUANYINMA_OUTPUT_DIR={core_output}", "bash", str(CORE_BUILDER), stdout=log, stderr=subprocess.STDOUT)
     core_archive = core_output / "libguanyinma.a"
+    if args.compile_only:
+        execute_layout(BUTTON_SOURCE, output / "layout-compile", None, core_archive, architecture, compile_only=True)
+        return 0
+    if args.numeric_only:
+        report = execute_layout(BUTTON_SOURCE, output / "numeric", args.device, core_archive, architecture, numeric_only=True)
+        (output / "summary.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+        return 1 if report["failedCount"] else 0
+    if args.status_only:
+        report = execute_layout(BUTTON_SOURCE, output / "status", args.device, core_archive, architecture, status_only=True)
+        negative = None
+        if args.negative_control:
+            negative = execute_layout(args.negative_control.resolve(), output / "status-negative-control",
+                args.device, core_archive, architecture, status_only=True)
+        (output / "summary.json").write_text(json.dumps({"current": report, "negativeControl": negative},
+            ensure_ascii=False, indent=2) + "\n")
+        return 1 if report["failedCount"] or (negative is not None and negative["failedCount"] == 0) else 0
     reports = {}
     if args.negative_control:
         reports["negativeControl"] = execute(args.negative_control.resolve(), output / "negative-control",
             args.device, core_archive, architecture)
     reports["current"] = execute(BUTTON_SOURCE, output / "current", args.device, core_archive, architecture)
+    if args.negative_control:
+        reports["negativeControlLayout"] = execute_layout(args.negative_control.resolve(), output / "negative-control-layout",
+            args.device, core_archive, architecture)
+    reports["currentLayout"] = execute_layout(BUTTON_SOURCE, output / "current-layout", args.device, core_archive, architecture)
     (output / "summary.json").write_text(json.dumps(reports, ensure_ascii=False, indent=2) + "\n")
-    return 1 if reports["current"]["failedCount"] or (args.negative_control and reports["negativeControl"]["failedCount"] == 0) else 0
+    current_failed = reports["current"]["failedCount"] + reports["currentLayout"]["failedCount"]
+    negative_failed = sum(reports[key]["failedCount"] for key in ["negativeControl", "negativeControlLayout"] if key in reports)
+    return 1 if current_failed or (args.negative_control and negative_failed == 0) else 0
 
 
 if __name__ == "__main__":

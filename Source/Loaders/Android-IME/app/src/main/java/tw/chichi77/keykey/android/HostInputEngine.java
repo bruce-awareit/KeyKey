@@ -18,6 +18,12 @@ final class HostInputEngine implements InputEngine {
         rust = new GuanyinmaInputEngine(modelPath, userDatabasePath, method, layout, options,
                 spaceSelects, useBigrams, false, true, filter);
     }
+    void setHardwareSelectionKeys(String value) { update(engine -> rust.setHardwareSelectionKeys(value)); }
+    String hardwareSelectionKeys() { return rust.hardwareSelectionKeys(); }
+    void setHardwareOptions(HardwareSmartSettings.Options value) { update(engine -> rust.setHardwareOptions(value)); }
+    InputEngine.Result handleHardwareCharacter(char value, boolean shift, boolean capsLock) {
+        return perform(engine -> rust.handleHardwareCharacter(value, shift, capsLock));
+    }
     private InputEngine backend() { return rust; }
     String coreError() { return transactionError != null ? transactionError : rust.lastError(); }
     void acknowledgeHostEffects() { pendingHostEffects = false; transactionError = null; }
@@ -76,6 +82,7 @@ final class HostInputEngine implements InputEngine {
     @Override public InputEngine.Result toggleHardwareLanguage() { return perform(InputEngine::toggleHardwareLanguage); }
     @Override public InputEngine.Result toggleHardwareWidth() { return perform(InputEngine::toggleHardwareWidth); }
     @Override public InputEngine.Result commitHardwarePunctuation(String value) { return perform(engine -> engine.commitHardwarePunctuation(value)); }
+    @Override public InputEngine.Result showTouchNumbers() { return perform(InputEngine::showTouchNumbers); }
     @Override public InputEngine.Result showHardwareSymbols() { return perform(InputEngine::showHardwareSymbols); }
     @Override public void prepareForHardwareInput() { update(InputEngine::prepareForHardwareInput); }
     @Override public void setHardwareTouchSmartEditing(boolean enabled) { update(engine -> engine.setHardwareTouchSmartEditing(enabled)); }
@@ -115,6 +122,8 @@ final class HostInputEngine implements InputEngine {
     @Override public boolean isTemporaryEnglish() { return backend().isTemporaryEnglish(); }
     @Override public boolean isHardwareFullWidth() { return backend().isHardwareFullWidth(); }
     @Override public boolean isShowingAssociatedPhrases() { return backend().isShowingAssociatedPhrases(); }
+    List<String> localSmartReadings() { return rust.localSmartReadings(); }
+    String pendingSmartReading() { return rust.pendingSmartReading(); }
     boolean hasPendingPhoneticReading() { return rust.hasPendingPhoneticReading(); }
     void setTouchPhoneticGrid(boolean enabled) {
         update(engine -> rust.setTouchPhoneticGrid(enabled));

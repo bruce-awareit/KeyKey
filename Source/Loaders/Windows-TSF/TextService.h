@@ -188,6 +188,14 @@ private:
     bool projectedWidthMode() const;
     bool orderedPrintableKey(const KeyEvent& event) const;
     HRESULT retryInputResult(TfEditCookie cookie, ITfContext* context);
+    HRESULT reconcileHostSelection(TfEditCookie cookie, ITfContext* context);
+    void rememberCompositionSelection(TfEditCookie cookie, ITfContext* context);
+    struct SuspendedInput;
+    void suspendComposition(bool away);
+    void observeSuspendedFocus(ITfContext* context);
+    HRESULT restoreSuspendedInput(TfEditCookie cookie, ITfContext* context);
+    bool hasSuspendedInput() const;
+    void clearSuspendedInput();
     HRESULT publishChineseMode(bool enabled);
     void abandonComposition();
     void updateCandidateWindow(TfEditCookie editCookie, ITfContext* context,
@@ -241,8 +249,14 @@ private:
     bool recoveryFullWidth_ = false;
     bool uiThreadFocused_ = true;
     bool fullWidthMode_ = false;
+    void resetShiftGesture();
+    bool shiftGestureReady(ITfContext* context, UINT key, ULONGLONG now) const;
     bool shiftTogglePending_ = false;
-    DWORD shiftPressedAt_ = 0;
+    bool shiftDown_ = false;
+    UINT shiftKey_ = 0;
+    ULONGLONG shiftPressedAt_ = 0;
+    DWORD shiftTimeoutMilliseconds_ = 300;
+    Microsoft::WRL::ComPtr<ITfContext> shiftContext_;
     bool candidateActive_ = false;
     bool endingComposition_ = false;
     bool pendingModeCommit_ = false;
@@ -264,6 +278,13 @@ private:
     Microsoft::WRL::ComPtr<ITfRange> retainedCommitRange_;
     Microsoft::WRL::ComPtr<ITfComposition> composition_;
     Microsoft::WRL::ComPtr<ITfContext> compositionContext_;
+    std::wstring compositionHostText_;
+    Microsoft::WRL::ComPtr<ITfRange> compositionHostSelection_;
+    HWND compositionOwner_ = nullptr;
+    HANDLE compositionOwnerToken_ = nullptr;
+    std::wstring resumePropertyName_;
+    std::vector<std::pair<HWND,HANDLE>> resumeOwners_;
+    std::vector<std::unique_ptr<SuspendedInput>> suspendedInput_;
     Microsoft::WRL::ComPtr<ITfContext> textEditContext_;
     Microsoft::WRL::ComPtr<ITfRange> candidateAnchor_;
     Microsoft::WRL::ComPtr<ITfContext> candidateContext_;

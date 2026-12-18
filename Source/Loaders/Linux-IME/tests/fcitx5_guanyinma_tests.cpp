@@ -125,6 +125,8 @@ void checkDefaultAndDeferredSettings() {
     fcitx::RawConfig raw;
     defaults.save(raw);
     require(raw.get("InputCore") == nullptr, "Removed core selector remains in configuration");
+    require(!sessionSettings(defaults, "chichi77-keykey-bopomofo").smart.omitTone,
+            "Smart tone omission must default to off");
     Fixture f;
     f.config.smartMode = false;
     f.request();
@@ -139,6 +141,31 @@ void checkDefaultAndDeferredSettings() {
     f.character('s');
     require(f.state.usesGuanyinma() && !f.state.settingsPending(), "Quiet new event did not apply settings");
     require(f.allCommitted() == committed, "Settings change replayed a commit");
+}
+
+void checkSmartToneOmission() {
+    fcitx::RawConfig raw;
+    raw.setValueByPath("SmartMandarin/OmitTone", "True");
+    KeyKeyConfig enabled;
+    enabled.load(raw);
+    Fixture f;
+    f.config = sessionSettings(enabled, "chichi77-keykey-bopomofo");
+    f.request();
+
+    f.type("sucl");
+    require(f.preedit() == "你好" && f.allCommitted().empty(),
+            "Fcitx did not show Smart Mandarin from untoned input");
+
+    KeyKeyConfig defaults;
+    f.config = sessionSettings(defaults, "chichi77-keykey-bopomofo");
+    f.request();
+    require(f.state.settingsPending() && f.preedit() == "你好",
+            "Turning off tone omission interrupted the old session");
+    require(f.key(linux_ime::KeyCode::Enter) && f.allCommitted() == "你好",
+            "Enter did not commit the untoned Smart Mandarin composition once");
+    f.type("su3cl3");
+    require(!f.state.settingsPending() && f.preedit() == "你好",
+            "Explicit tones did not work after the deferred preference applied");
 }
 
 void checkCandidateOwnershipAndOneCommit() {
@@ -188,13 +215,111 @@ void checkClientUnfocusCommitAndRepeatedReset() {
     capabilities |= fcitx::CapabilityFlag::ClientUnfocusCommit;
     f.context.setCapabilityFlags(capabilities);
     f.context.focusOut();
-    f.state.commitAndReset(true);
+    f.state.commitAndReset(true, fcitx::EventType::InputContextFocusOut);
     f.state.reset();
-    f.state.commitAndReset(true);
+    f.state.commitAndReset(true, fcitx::EventType::InputContextFocusOut);
     require(f.context.commits.empty(), "Client-unfocus preedit was committed a second time");
     f.context.focusIn();
     f.character('s');
     require(f.preedit() == "ㄋ", "Old composition revived after a new host boundary");
+}
+
+void checkFocusOutPreeditDelivery() {
+    enum class Delivery { Framework, Client, ServerUi };
+    struct Phrase { const char *keys; const char *text; const char *alternative; };
+    const Phrase phrases[] = {
+        {"su3cl3", "你好", "你好"},
+        {"z;4y945k41u0 ", "放在這邊", "放在這邊"},
+        {"fu/3ru84ul4fm4s83xu3j06sk7fm4c931u0 ",
+         "請假要去哪裡玩呢去海邊", "請假要去哪裡完呢去海邊"},
+    };
+    for (const auto &phrase : phrases) {
+        for (const auto delivery : {Delivery::Framework, Delivery::Client, Delivery::ServerUi}) {
+            Fixture f;
+            f.config.smartMode = true;
+            f.config.smart.learnCandidateOverrides = false;
+            f.config.smart.learnBigrams = false;
+            fcitx::CapabilityFlags flags;
+            if (delivery != Delivery::ServerUi) {
+                flags |= fcitx::CapabilityFlag::Preedit;
+                flags |= fcitx::CapabilityFlag::FormattedPreedit;
+            }
+            if (delivery == Delivery::Client) flags |= fcitx::CapabilityFlag::ClientUnfocusCommit;
+            f.context.setCapabilityFlags(flags);
+            f.request();
+            for (const char *key = phrase.keys; *key; ++key) {
+                if (*key == ' ') f.key(linux_ime::KeyCode::Space);
+                else f.character(*key);
+            }
+            f.key(linux_ime::KeyCode::Down);
+            const auto oldCandidates = f.context.inputPanel().candidateList();
+            require(oldCandidates && oldCandidates->size() > 0, "Focus-out fixture did not open candidates");
+            const auto pending = delivery == Delivery::ServerUi
+                ? f.context.inputPanel().preedit().toStringForCommit()
+                : f.context.inputPanel().clientPreedit().toStringForCommit();
+            const auto alreadyCommitted = f.allCommitted();
+            const auto original = alreadyCommitted + pending;
+            require(original == phrase.text || original == phrase.alternative,
+                    "Unexpected original composition in focus-out fixture: " + original);
+            const auto previousCalls = f.context.commits.size();
+            f.context.focusOut();
+            if (delivery == Delivery::Framework) {
+                // Model Fcitx's documented ReservedFirst phase. The native
+                // D-Bus smoke also exercises that real Instance event chain.
+                f.context.commitString(pending);
+            }
+            require(f.state.commitAndReset(true, fcitx::EventType::InputContextFocusOut),
+                    "Focus-out handoff did not retire its live owner");
+            const auto expected = delivery == Delivery::Client ? alreadyCommitted : original;
+            const auto expectedCalls = previousCalls + (delivery == Delivery::Client ? 0 : 1);
+            require(f.allCommitted() == expected && f.context.commits.size() == expectedCalls,
+                    "Focus-out duplicated or lost the pending composition: " + f.allCommitted());
+            require(f.context.inputPanel().clientPreedit().empty() &&
+                        f.context.inputPanel().preedit().empty() &&
+                        !f.context.inputPanel().candidateList(),
+                    "Focus-out retained preedit or candidates");
+            require(f.state.commitAndReset(true, fcitx::EventType::InputContextFocusOut),
+                    "Repeated focus-out did not finish quietly");
+            f.state.reset();
+            oldCandidates->candidate(0).select(&f.context);
+            require(f.allCommitted() == expected && f.context.commits.size() == expectedCalls,
+                    "Repeated focus-out/reset or an old candidate replayed a commit");
+            f.context.focusIn();
+            f.character('s');
+            const auto nextPreedit = delivery == Delivery::ServerUi
+                ? f.context.inputPanel().preedit().toString() : f.preedit();
+            require(nextPreedit == "ㄋ" && f.allCommitted() == expected,
+                    "A new focused composition inherited old text");
+        }
+    }
+
+    for (const auto reason : {std::optional<fcitx::EventType>{},
+                              std::optional<fcitx::EventType>{fcitx::EventType::InputContextSwitchInputMethod}}) {
+        Fixture f;
+        f.config.smartMode = true;
+        f.request();
+        f.type("su3cl3");
+        fcitx::CapabilityFlags flags(fcitx::CapabilityFlag::Preedit);
+        flags |= fcitx::CapabilityFlag::ClientUnfocusCommit;
+        f.context.setCapabilityFlags(flags);
+        f.context.focusOut();
+        require(f.state.commitAndReset(true, reason) && f.allCommitted() == "你好" &&
+                    f.context.commits.size() == 1,
+                "An explicit handoff was mistaken for an already delivered FocusOut");
+    }
+
+    {
+        Fixture f;
+        f.config.smartMode = true;
+        f.request();
+        f.type("su3cl3");
+        // Visible non-committable feedback is not a framework-delivered preedit.
+        f.context.inputPanel().setClientPreedit(fcitx::Text("提示", fcitx::TextFormatFlag::DontCommit));
+        f.context.focusOut();
+        require(f.state.commitAndReset(true, fcitx::EventType::InputContextFocusOut) &&
+                    f.allCommitted() == "你好" && f.context.commits.size() == 1,
+                "Non-committable client feedback suppressed a necessary finish");
+    }
 }
 
 void checkModeWidthAndEnglishPassThrough() {
@@ -220,6 +345,44 @@ void checkModeWidthAndEnglishPassThrough() {
     f.request();
     f.character('b');
     require(f.state.usesGuanyinma() && f.allCommitted() == before + "ａｂ", "Settings replacement lost English/full-width mode");
+}
+
+void checkCapsLockPreference() {
+    const auto sendLetter = [](Fixture &fixture, char value, bool shift, bool capsLock) {
+        linux_ime::KeyEvent event;
+        event.character = value;
+        event.text.assign(1, value);
+        event.rawShift = shift;
+        if (shift) event.modifiers = linux_ime::KeyModifier::Shift;
+        event.capsLock = capsLock;
+        return fixture.send(event);
+    };
+    for (const auto method : {linux_ime::InputMethod::Bopomofo, linux_ime::InputMethod::Cangjie,
+                             linux_ime::InputMethod::Simplex}) {
+        for (const bool smart : {false, true}) {
+            if (method != linux_ime::InputMethod::Bopomofo && smart) continue;
+            Fixture f;
+            f.config.inputMethod = method;
+            f.config.smartMode = smart;
+            f.config.smart.shiftAlwaysUppercase = true;
+            f.config.ignoreCapsLockInChinese = true;
+            f.config.shiftFollowsCapsLock = true;
+            f.request();
+            sendLetter(f, 'A', true, false);
+            sendLetter(f, 'b', true, true);
+            require(f.allCommitted() == "aB", "Shift did not use the Caps Lock lamp in Chinese mode");
+            sendLetter(f, 'H', false, true);
+            require(!f.preedit().empty() && f.allCommitted() == "aB",
+                    "Caps Lock bypassed Chinese composition");
+        }
+    }
+    Fixture english;
+    english.config.ignoreCapsLockInChinese = true;
+    english.config.shiftFollowsCapsLock = true;
+    english.request();
+    english.state.initializeMode(false);
+    require(!sendLetter(english, 'A', false, true) && english.allCommitted().empty(),
+            "The Chinese Caps Lock setting intercepted English input");
 }
 
 void checkBopomofoWindowsLetterCase() {
@@ -403,6 +566,50 @@ void checkSimplifiedOutputAndKeypad() {
             "Actual keypad digit was consumed as a candidate selection");
 }
 
+void checkOptInKeypadSelection() {
+    for (bool smart : {false, true}) for (bool enabled : {false, true}) for (bool numLock : {false, true}) {
+        Fixture f;
+        f.config.smartMode = smart;
+        f.config.smart.candidateSelectionKeys = "12345678";
+        f.config.keypadSelectionEnabled = enabled;
+        f.request();
+        f.type("su3");
+        if (smart) f.key(linux_ime::KeyCode::Down);
+        const auto candidates = f.context.inputPanel().candidateList();
+        require(candidates && candidates->size() > 0, "Missing keypad fixture candidates");
+        const auto selected = candidates->candidate(0).text().toString();
+        linux_ime::KeyEvent keypad;
+        keypad.character = '1'; keypad.text = "1"; keypad.keypad = true; keypad.numLock = numLock;
+        f.send(keypad);
+        if (enabled && numLock) {
+            require(f.allCommitted().find('1') == std::string::npos, "Opted-in keypad digit leaked to host");
+            if (!smart) require(f.allCommitted() == selected, "Traditional keypad chose wrong candidate");
+            else require(!f.context.inputPanel().candidateList(), "Smart keypad did not close candidates");
+        } else require(!f.allCommitted().empty() && f.allCommitted().back() == '1', "Inactive keypad selection changed literal input");
+    }
+    for (auto method : {linux_ime::InputMethod::Cangjie, linux_ime::InputMethod::Simplex})
+        for (bool enabled : {false, true}) for (bool numLock : {false, true}) {
+            Fixture f; f.config.inputMethod = method; f.config.smartMode = false;
+            f.config.keypadSelectionEnabled = enabled;
+            f.request(); f.type("a"); f.key(linux_ime::KeyCode::Space);
+            const auto candidates = f.context.inputPanel().candidateList();
+            require(candidates && candidates->size() > 0, "Missing table keypad candidates");
+            const auto selected = candidates->candidate(0).text().toString();
+            linux_ime::KeyEvent keypad; keypad.character = '1'; keypad.text = "1";
+            keypad.keypad = true; keypad.numLock = numLock;
+            f.send(keypad);
+            if (enabled && numLock) require(f.allCommitted() == selected, "Table keypad did not select candidate");
+            else require(!f.allCommitted().empty() && f.allCommitted().back() == '1', "Inactive table keypad changed literal input");
+        }
+    for (const auto &keys : {"asdfghjk", "asdfzxcv", "123456789"}) {
+        Fixture f; f.config.keypadSelectionEnabled = true; f.config.smart.candidateSelectionKeys = keys;
+        f.request(); f.type("su3"); f.key(linux_ime::KeyCode::Down);
+        linux_ime::KeyEvent keypad; keypad.character = '1'; keypad.text = "1"; keypad.keypad = true; keypad.numLock = true;
+        f.send(keypad);
+        require(!f.allCommitted().empty() && f.allCommitted().back() == '1', "Non-eight-digit Smart bindings opted into keypad selection");
+    }
+}
+
 void checkAssociatedShortcutDoesNotSelect() {
     Fixture f;
     f.config.smartMode = false;
@@ -433,6 +640,7 @@ void checkSavedPreferenceMapping() {
     raw.setValueByPath("AssociatedPhrases/history", "True");
     raw.setValueByPath("UseUserPhrases", "False");
     raw.setValueByPath("SmartMandarin/ComposingTextBufferSize", "20");
+    raw.setValueByPath("SmartMandarin/OmitTone", "True");
     raw.setValueByPath("SmartMandarin/CandidateSelectionKeys", "asdfzxcv");
     raw.setValueByPath("SmartMandarin/SelectionReturnsToEnd", "True");
     raw.setValueByPath("SmartMandarin/ShiftKeyAlwaysCommitUppercaseCharacters", "True");
@@ -459,7 +667,8 @@ void checkSavedPreferenceMapping() {
     auto settings = sessionSettings(restored, "chichi77-keykey-bopomofo");
     require(!settings.smartMode && settings.traditionalSelectionKeys == "asdfghjk" && settings.ignoreCapsLockInChinese &&
             !settings.literalKeypad && !settings.userPhrases, "General/traditional preferences did not round-trip into Rust settings");
-    require(settings.smart.maxCompletedSyllables == 20 && settings.smart.candidateSelectionKeys == "asdfzxcv" &&
+    require(settings.smart.omitTone && settings.smart.maxCompletedSyllables == 20 &&
+            settings.smart.candidateSelectionKeys == "asdfzxcv" &&
             settings.smart.selectionReturnsToEnd && settings.smart.shiftAlwaysUppercase && !settings.smart.useBigrams &&
             !settings.smart.learnBigrams && !settings.smart.learnCandidateOverrides, "Smart preferences did not map into Rust settings");
     require(settings.table.composeWhileTyping && !settings.table.clearOnError && settings.table.learnSelection &&
@@ -479,7 +688,10 @@ void checkSettingsPresentationAndStorage() {
     fcitx::RawConfig initial;
     initial.setValueByPath("DefaultChineseMode", "False");
     initial.setValueByPath("IgnoreCapsLockInChinese", "True");
+    initial.setValueByPath("ShiftFollowsCapsLock", "True");
+    initial.setValueByPath("ShiftToggleTimeoutMilliseconds", "500");
     initial.setValueByPath("LiteralKeypad", "False");
+    initial.setValueByPath("UseKeypadForCandidateSelection", "True");
     initial.setValueByPath("CandidateWindowStyle", "Horizontal");
     initial.setValueByPath("ToggleInputMethodWithControlBackslash", "False");
     initial.setValueByPath("ToggleInputModeWithShift", "False");
@@ -512,8 +724,14 @@ void checkSettingsPresentationAndStorage() {
     settings.load(settingsView(before));
     fcitx::RawConfig displayed;
     settings.save(displayed);
-    require(displayed.valueByPath("General/CandidateWindowStyle") &&
+    require(displayed.valueByPath("General/UseKeypadForCandidateSelection") &&
+                *displayed.valueByPath("General/UseKeypadForCandidateSelection") == "True" &&
+                displayed.valueByPath("General/CandidateWindowStyle") &&
                 *displayed.valueByPath("General/CandidateWindowStyle") == "Horizontal" &&
+                displayed.valueByPath("General/ShiftFollowsCapsLock") &&
+                *displayed.valueByPath("General/ShiftFollowsCapsLock") == "True" &&
+                displayed.valueByPath("General/ShiftToggleTimeoutMilliseconds") &&
+                *displayed.valueByPath("General/ShiftToggleTimeoutMilliseconds") == "500" &&
                 displayed.valueByPath("Phonetic/SmartMandarin/ComposingTextBufferSize") &&
                 *displayed.valueByPath("Phonetic/SmartMandarin/ComposingTextBufferSize") == "20" &&
                 displayed.valueByPath("UserPhrases/UseUserPhrases") &&
@@ -582,12 +800,14 @@ void checkSettingsPresentationAndStorage() {
     const auto associatedType = descriptionValue("SettingsConfig/AssociatedPhrases/Type");
     requireOrder("SettingsConfig", {"About", "UpdateNotification", "General", "Phonetic", "Cangjie",
                                      "Simplex", "UserPhrases", "AssociatedPhrases"});
-    requireOrder(generalType, {"DefaultChineseMode", "IgnoreCapsLockInChinese", "LiteralKeypad",
+    requireOrder(generalType, {"DefaultChineseMode", "IgnoreCapsLockInChinese", "ShiftFollowsCapsLock",
+                                    "UseKeypadForCandidateSelection", "LiteralKeypad",
                                     "CandidateWindowStyle", "ToggleInputMethodWithControlBackslash",
-                                    "ToggleInputModeWithShift", "PlaySoundOnTypingError", "TraditionalToSimplified"});
+                                    "ToggleInputModeWithShift", "ShiftToggleTimeoutMilliseconds",
+                                    "PlaySoundOnTypingError", "TraditionalToSimplified"});
     requireOrder(phoneticType, {"BopomofoMode", "BopomofoLayout", "UseAllUnicodeCharacters",
                                      "TraditionalSelectionKeys", "SmartMandarin"});
-    requireOrder(smartType, {"ShowCandidateListWithSpace", "CandidateCursorAtEndOfTargetBlock",
+    requireOrder(smartType, {"ShowCandidateListWithSpace", "OmitTone", "CandidateCursorAtEndOfTargetBlock",
                                           "CandidateSelectionKeys", "ComposingTextBufferSize", "ClearComposingTextWithEsc",
                                           "SelectionReturnsToEnd", "ShiftKeyAlwaysCommitUppercaseCharacters",
                                           "UseBigrams", "LearnCandidateOverrides", "LearnBigrams"});
@@ -677,7 +897,9 @@ void checkReentrantContextDestruction() {
                 context.reset();
             };
             auto *const active = state.get();
-            const bool finished = active->commitAndReset();
+            const bool finished = active->commitAndReset(false, clientUnfocus
+                ? std::optional<fcitx::EventType>{fcitx::EventType::InputContextFocusOut}
+                : std::nullopt);
             require(!original.isValid() && !finished && !state && !context,
                     "Handoff reported a live owner after reentrant reset/preedit destruction: clientUnfocus=" + std::to_string(clientUnfocus) +
                     ", updates=" + std::to_string(updates) + ", finished=" + std::to_string(finished));
@@ -718,16 +940,20 @@ void checkReentrantContextDestruction() {
 int main() {
     try {
         checkDefaultAndDeferredSettings();
+        checkSmartToneOmission();
         checkCandidateOwnershipAndOneCommit();
         checkStaleViewAndPageClick();
         checkClientUnfocusCommitAndRepeatedReset();
+        checkFocusOutPreeditDelivery();
         checkModeWidthAndEnglishPassThrough();
         checkBopomofoWindowsLetterCase();
+        checkCapsLockPreference();
         checkInitializationFailureAndRetryBoundary();
         checkTableHandoffAndIndependentContexts();
         checkSmartClickAndUtf8Cursor();
         checkAssociatedWidthAndSensitiveFields();
         checkSimplifiedOutputAndKeypad();
+        checkOptInKeypadSelection();
         checkAssociatedShortcutDoesNotSelect();
         checkSavedPreferenceMapping();
         checkSettingsPresentationAndStorage();

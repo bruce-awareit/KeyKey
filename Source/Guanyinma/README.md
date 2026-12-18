@@ -41,7 +41,7 @@ CI 的權責固定如下；本機核心開發仍可直接執行後面的獨立�
 | 平台 | 平台建置與 FE 接合 | Rust 準備／使用 |
 |---|---|---|
 | macOS | `package-macos.yml` | 鎖定工具鏈；標準 Xcode build phase 連入 Rust，少量 integration 測試，產物保留 runtime notices |
-| Windows | `package-windows.yml` | x64／x86 targets；共用 PowerShell／CMake 建置必須連入 Rust，聚焦 TSF 接合測試 |
+| Windows | `package-windows.yml`；ARM64 另用 `package-windows-arm64.yml` | 保留 x64／x86 預設流程；ARM64 用獨立入口建置原生產品與所需相容 TSF，聚焦 FE 接合，原生驗收界線見 [ARM64 說明](../../docs/WINDOWS_ARM64_TSF.md) |
 | iOS | `package-ios.yml`、Xcode Cloud `ci_post_clone.sh` | 三個 Apple targets；App／extension 必須連結 Rust，少量 Swift FE smoke 與既有封裝檢查；Cloud hook 缺少 rustup 時會下載並校驗官方固定版本 |
 | Android | `android-play-release.yml` | 四個 Android targets／固定 NDK；Rust 靜態庫連入 JNI，少量真 JNI smoke |
 | Linux | `linux-ci.yml` | `prepare-guanyinma.sh` 準備鎖定工具鏈；Fcitx／engine-only 產品建置與套件必須連入 Rust |
@@ -91,13 +91,14 @@ python3 tools/test-core.py --sqlite-provider bundled --report target/core-bundle
 
 `--build-only` 只編譯，報告為 `built_not_executed`、`executed: false`，不能當作 runtime 通過。未提供 runner 的非本機目標會拒絕 runtime 測試。`--skip-c-abi` 明確縮小本次範圍；六平台 CI 不使用這個選項。runner 必須執行原測試 binary、保留失敗 exit code，並為 C consumer 帶回實際使用的使用者 DB，不能以傳輸成功代替測試成功。
 
-[Guanyinma Core workflow](../../.github/workflows/guanyinma-core.yml) 負責完整核心矩陣，平台建置及發布工具依前述分工各自驗證。六個 matrix 項目共用同一入口，CI helpers 需要 Python 3.11 以上：
+[Guanyinma Core workflow](../../.github/workflows/guanyinma-core.yml) 負責完整核心矩陣，平台建置及發布工具依前述分工各自驗證。六平台共用同一入口，Windows x64、ARM64 各用原生 runner 並分開報告；CI helpers 需要 Python 3.11 以上：
 
 | 目標 | 執行環境 | SQLite |
 |---|---|---|
 | Linux | Ubuntu 原生程序 | system |
 | macOS | macOS 原生程序 | system |
-| Windows | Windows／MSVC 原生程序 | bundled |
+| Windows x64 | Windows x64／MSVC 原生程序 | bundled |
+| Windows ARM64 | Windows 11 ARM64／MSVC 原生程序 | bundled |
 | FreeBSD | FreeBSD VM 原生程序 | system |
 | iOS | CI 自建的無視窗 Simulator，由 `simctl spawn` 執行 | system SDK |
 | Android | CI 無視窗 emulator，由 `adb` 執行 | bundled |
@@ -263,6 +264,8 @@ callback 的文字只在該次呼叫有效，不含尾端 NUL；不可保存指�
 | `clear_composing_with_escape` | `false` | 無未完成讀音時，Esc 是否清除整句 |
 | `candidate_selection_keys` | `null` | 預設八鍵，依注音配置使用 `12345678`、`asdfzxcv` 或 `asdfjkl;` |
 
+`space_opens_candidates: false` 時，桌面與觸控好打注音依末音節狀態處理空白鍵：省略聲調的末音節未指定聲調或選字時，第一次空白只指定末音節第一聲，前面聲調條件保留；末音節已有聲調或明確選字後，空白插入真正空格。倚天 26 鍵等多義鍵依完整預覽辨識末音節，避免把既有聲調重新當作聲母。空白選字開啟時沿用候選操作。
+
 例如 `max_completed_syllables: 10, shift_at_limit: false` 保留十個已完成音節，第十一個完成才擠出；相同上限搭配 `shift_at_limit: true` 可保留既有九／十邊界。擠字一律移出最前方完整詞段並固定下一詞段，必要時連同開頭半形空白移出；送出後的前段不在可編輯 graph 內。上限二十使用同一規則。
 
 `open_candidates.index` 是零起算的已完成讀音位置；`set_cursor.index` 是讀音之間的游標，範圍 `0..=readings.len()`。`close_candidates` 只關閉候選並保留組字與游標。`select.index` 仍是當頁索引，快照中的 `candidate_spans` 提供完整候選的讀音跨度與 query，`segments` 提供目前詞段與分數。
@@ -403,7 +406,7 @@ apply 接受帶有 `type` 的嚴格 JSON；未知欄位、無效文字與超出�
 
 其他操作包含 `page`、`move_highlight`、`open_candidates`、`close_candidates`、`set_cursor`、`set_smart_options`、`set_method`、`set_layout`、`set_table_options`、`set_english`、`finish`、`reset`。設定／快照欄位與完整鍵名見 [engine.rs](src/engine.rs)；C 呼叫例見 [c_abi_smoke.c](tests/c_abi_smoke.c)。
 
-session result 包含 `composition`、底層 `phonetic`／`code`、完整 `candidates`、當頁 `displayed_candidates`、頁面與反白、中英／全半形／行為設定，以及 `effects`（`commit`、`handled`、`beep`、`delete_backward`、`send_return`、`discard_composition`）。游標以 Unicode scalar 計數，frontend 需轉為自己的 UTF-16 或宿主範圍。`snapshot` 沒有新的 effects，避免重複送字；session result 的 row count 是完整候選數。
+session result 包含 `composition`、底層 `phonetic`／`code`、完整 `candidates`、當頁 `displayed_candidates`、頁面與反白、中英／全半形／行為設定，以及 `effects`（`commit`、`handled`、`beep`、`delete_backward`、`send_return`、`discard_composition`）。觸控 session 的 `local_readings` 提供與已完成／暫存組字依序對應的原始音節及未完成尾段，literal 空格為空字串；模型猜測的聲調不會寫回來源。`phonetic_space_first_tone` 指示當前空白是否只指定末音節第一聲；讀音已完成時則插入真正空格。游標以 Unicode scalar 計數，frontend 需轉為自己的 UTF-16 或宿主範圍。`snapshot` 沒有新的 effects，避免重複送字；session result 的 row count 是完整候選數。
 
 ## 驗證用途與授權
 

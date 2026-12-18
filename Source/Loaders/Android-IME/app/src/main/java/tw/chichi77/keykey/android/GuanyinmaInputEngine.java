@@ -26,11 +26,14 @@ final class GuanyinmaInputEngine implements InputEngine {
     private EnumSet<InputEngine.InputMode> allowedModes = EnumSet.allOf(InputEngine.InputMode.class);
     private boolean shifted, temporaryEnglish, hardwareFullWidth, hardwareSmartEditing, hardwareTouchSmartEditing;
     private boolean useBigrams = true, spaceSelects, touchPhoneticGrid;
+    private HardwareSmartSettings.Options hardwareOptions = HardwareSmartSettings.Options.defaults();
     private enum Overlay { NONE, SYMBOLS, ASSOCIATED }
     private Overlay overlay = Overlay.NONE;
     private List<String> overlayCandidates = List.of();
     private int overlayPage, overlayHighlight;
     private String lastError;
+    private String hardwareSelectionKeys = "12345678";
+    private final java.util.Map<String, String> readingLabels = new java.util.HashMap<>();
     private long failureEpoch;
 
     GuanyinmaInputEngine(String modelPath, String userDatabasePath, ChineseInputMethod method,
@@ -67,11 +70,38 @@ final class GuanyinmaInputEngine implements InputEngine {
     private static String methodName(ChineseInputMethod method) { return method.name().toLowerCase(Locale.ROOT); }
     private JSONObject smartOptions() {
         return object("use_bigrams", useBigrams, "space_opens_candidates", spaceSelects,
-            "candidate_cursor_at_end", false, "clear_composing_with_escape", false,
-            "shift_always_uppercase", false,
-            "max_completed_syllables", touchPhoneticGrid && !hardwareSmartEditing ? 12 : 10,
-            "shift_at_limit", !hardwareSmartEditing, "selection_returns_to_end", !hardwareSmartEditing,
-            "candidate_selection_keys", "123456789");
+            "omit_tone", hardwareSmartEditing && hardwareOptions.omitTone(),
+            "candidate_cursor_at_end", hardwareSmartEditing && hardwareOptions.cursorAtEnd(),
+            "clear_composing_with_escape", hardwareSmartEditing && hardwareOptions.clearEscape(),
+            "shift_always_uppercase", hardwareSmartEditing && hardwareOptions.shiftUpper(),
+            "max_completed_syllables", hardwareSmartEditing ? hardwareOptions.maxSyllables()
+                    : touchPhoneticGrid && !hardwareTouchSmartEditing ? 12 : 10,
+            "shift_at_limit", !hardwareSmartEditing,
+            "selection_returns_to_end", !hardwareSmartEditing || hardwareOptions.returnsToEnd(),
+            "candidate_selection_keys", hardwareSmartEditing || hardwareTouchSmartEditing ? hardwareSelectionKeys : "123456789");
+    }
+    private JSONObject behaviorOptions() {
+        return object("ignore_caps_lock_in_chinese", hardwareSmartEditing && hardwareOptions.ignoreCaps(),
+                "literal_keypad", true);
+    }
+    String hardwareSelectionKeys() { return hardwareSelectionKeys; }
+    void setHardwareSelectionKeys(String value) {
+        if (value.equals(hardwareSelectionKeys)) return;
+        if (hasComposition()) return; // Settings adopt at the same quiet boundary as hardware options.
+        String previous = hardwareSelectionKeys;
+        hardwareSelectionKeys = value;
+        operate(object("type", "set_smart_options", "options", smartOptions()));
+        if (lastError != null) hardwareSelectionKeys = previous;
+    }
+    void setHardwareOptions(HardwareSmartSettings.Options value) {
+        if (value.equals(hardwareOptions)) return;
+        if (hasComposition()) { lastError = "請先完成組字後再變更實體鍵盤設定。"; return; }
+        HardwareSmartSettings.Options old = hardwareOptions;
+        hardwareOptions = value;
+        try {
+            apply(object("type", "set_smart_options", "options", smartOptions()));
+            apply(object("type", "set_behaviors", "behaviors", behaviorOptions()));
+        } catch (RuntimeException error) { hardwareOptions = old; lastError = diagnostic(error); }
     }
     private JSONObject learningOptions() {
         return object("user_phrases", true, "candidate_overrides", true, "bigrams", useBigrams, "table_learning", true);
@@ -87,7 +117,7 @@ final class GuanyinmaInputEngine implements InputEngine {
             "layout", layout.coreValue, "user_database", userDatabasePath,
             "prime_smart_mandarin", primeSmartMandarin,
             "traditional_selection_keys", "123456789", "table_selection_keys", "123456789",
-            "smart", smartOptions(), "learning", learningOptions(),
+            "smart", smartOptions(), "learning", learningOptions(), "behaviors", behaviorOptions(),
             "cangjie", tableOptionsJSON(method == ChineseInputMethod.CANGJIE ? options : new TableInputOptions(ChineseInputMethod.CANGJIE)),
             "simplex", tableOptionsJSON(method == ChineseInputMethod.SIMPLEX ? options : new TableInputOptions(ChineseInputMethod.SIMPLEX)));
     }
@@ -276,6 +306,12 @@ final class GuanyinmaInputEngine implements InputEngine {
         setMode(allowedModes.contains(InputEngine.InputMode.BOPOMOFO) ? InputEngine.InputMode.BOPOMOFO : allowedModes.iterator().next());
         if (lastError == null) temporaryEnglish = shifted = false;
     }
+    @Override public InputEngine.Result showTouchNumbers() {
+        if (!allowedModes.contains(InputEngine.InputMode.NUMBER)) return InputEngine.Result.update();
+        InputEngine.Result result = setMode(InputEngine.InputMode.NUMBER);
+        if (lastError == null) shifted = temporaryEnglish = false;
+        return result;
+    }
     @Override public InputEngine.Result handleSoftKey(String value) {
         return handleSoftKey(value, false);
     }
@@ -302,7 +338,10 @@ final class GuanyinmaInputEngine implements InputEngine {
             case "SPACE" -> result = space();
             case "ENTER" -> result = enter();
             case "ESCAPE" -> result = escape();
-            case "SYMBOL" -> result = showOverlay(InputEngine.symbolCandidates());
+            case "SYMBOL" -> result = showOverlay(mode == InputEngine.InputMode.NUMBER
+                    ? KeyboardLayoutProfile.NUMBER_SYMBOL_CANDIDATES : InputEngine.symbolCandidates());
+            case "..." -> result = mode == InputEngine.InputMode.NUMBER
+                    ? direct(value) : InputEngine.Result.update();
             case "EMOJI" -> result = showOverlay(InputEngine.emojiCandidates());
             default -> result = value.codePointCount(0, value.length()) == 1
                     ? character(value, true, omitTone) : InputEngine.Result.update();
@@ -313,7 +352,9 @@ final class GuanyinmaInputEngine implements InputEngine {
     private InputEngine.Result character(String value, boolean touch, boolean omitTone) {
         if (mode != InputEngine.InputMode.BOPOMOFO) return direct(touch && shifted ? value.toUpperCase(Locale.ROOT) : value);
         if (touch && (value.equals("，") || value.equals("。")
-                || value.equals("、") || value.equals("？"))) return direct(value);
+                || value.equals("、") || value.equals("？") || isTouchLiteralPunctuation(value))) {
+            return direct(value);
+        }
         if (!touch && (chineseInputMethod() == ChineseInputMethod.SMART || chineseInputMethod().isTable())
                 && value.length() == 1 && value.charAt(0) >= 'A' && value.charAt(0) <= 'Z') {
             if (chineseInputMethod() == ChineseInputMethod.SMART && !text("reading").isEmpty()) return InputEngine.Result.update();
@@ -321,10 +362,18 @@ final class GuanyinmaInputEngine implements InputEngine {
         }
         clearOverlay();
         String key = value.toLowerCase(Locale.ROOT);
-        String operation = touch && omitTone && isTouchSmartComposition()
+        boolean phoneticGridInput = (touch && omitTone)
+                || (!touch && hardwareTouchSmartEditing && usesTouchPhoneticGrid());
+        String operation = phoneticGridInput && isTouchSmartComposition()
                 && key.length() == 1 && layout.isPhoneticKey(key.charAt(0))
                 ? "touch_phonetic" : "character";
         return offerAssociated(operate(object("type", operation, "text", key)));
+    }
+
+    private boolean isTouchLiteralPunctuation(String key) {
+        if (chineseInputMethod().isTable()) return "@-;,./".contains(key);
+        return KeyboardLayoutProfile.NUMBER_SYMBOL_CANDIDATES.contains(key)
+                && !layout.isPhoneticKey(key.charAt(0));
     }
 
     @Override public InputEngine.Result handleHardwareCharacter(char value) {
@@ -332,6 +381,14 @@ final class GuanyinmaInputEngine implements InputEngine {
         if (overlay == Overlay.SYMBOLS && value >= '1' && value <= '9') return width(selectDisplayedCandidate(value - '1'));
         if (chineseInputMethod().isTable() && !displayedCandidates().isEmpty() && (value == '<' || value == '>')) { changePage(value == '<' ? -1 : 1); return InputEngine.Result.update(); }
         return width(character(String.valueOf(value), false, false));
+    }
+    InputEngine.Result handleHardwareCharacter(char value, boolean shift, boolean capsLock) {
+        if (!prepareHardware()) return InputEngine.Result.update();
+        if (overlay != Overlay.NONE || !hardwareSmartEditing) return handleHardwareCharacter(value);
+        if (mode != InputEngine.InputMode.BOPOMOFO) return width(direct(String.valueOf(value)));
+        clearOverlay();
+        return width(offerAssociated(operate(object("type", "character", "text", String.valueOf(value),
+                "modifiers", object("shift", shift, "caps_lock", capsLock)))));
     }
     @Override public InputEngine.Result commitHardwareLiteral(char value) { return prepareHardware() ? width(direct(String.valueOf(value))) : InputEngine.Result.update(); }
     @Override public InputEngine.Result handleHardwareSpace() { return prepareHardware() ? space(hardwareFullWidth) : InputEngine.Result.update(); }
@@ -351,13 +408,21 @@ final class GuanyinmaInputEngine implements InputEngine {
     }
     private boolean prepareHardware() { long before = failureEpoch; prepareForHardwareInput(); return before == failureEpoch; }
     @Override public void prepareForHardwareInput() { if (temporaryEnglish) endTemporaryEnglish(); setHardwareSmartEditing(!hardwareTouchSmartEditing); }
-    @Override public void setHardwareTouchSmartEditing(boolean enabled) { hardwareTouchSmartEditing = enabled; }
+    @Override public void setHardwareTouchSmartEditing(boolean enabled) {
+        if (enabled == hardwareTouchSmartEditing) return;
+        if (hasComposition()) { lastError = "請先完成組字後再變更實體鍵盤設定。"; return; }
+        boolean old = hardwareTouchSmartEditing;
+        hardwareTouchSmartEditing = enabled;
+        try { apply(object("type", "set_smart_options", "options", smartOptions())); }
+        catch (RuntimeException error) { hardwareTouchSmartEditing = old; failureEpoch++; lastError = diagnostic(error); }
+    }
     @Override public void setHardwareSmartEditing(boolean enabled) {
         if (enabled == hardwareSmartEditing) return;
         boolean old = hardwareSmartEditing; hardwareSmartEditing = enabled;
         try {
             apply(object("type", "set_profile", "profile", enabled ? "desktop" : "touch"));
             apply(object("type", "set_smart_options", "options", smartOptions()));
+            apply(object("type", "set_behaviors", "behaviors", behaviorOptions()));
         } catch (RuntimeException error) { hardwareSmartEditing = old; failureEpoch++; lastError = diagnostic(error); }
     }
     private InputEngine.Result showOverlay(List<String> values) {
@@ -378,7 +443,7 @@ final class GuanyinmaInputEngine implements InputEngine {
         if (array("candidates").length() > 0) { changePage(1); return InputEngine.Result.update(); }
         if (array("readings").length() == 0) return InputEngine.Result.update();
         int index = hardwareSmartEditing
-                ? Math.min(number("reading_cursor"), array("readings").length() - 1)
+                ? Math.max(0, Math.min(number("reading_cursor") - (hardwareOptions.cursorAtEnd() ? 1 : 0), array("readings").length() - 1))
                 : array("readings").length() - 1;
         return operate(object("type", "open_candidates", "index", index));
     }
@@ -400,14 +465,20 @@ final class GuanyinmaInputEngine implements InputEngine {
     @Override public InputEngine.Result enter() {
         if (overlay == Overlay.ASSOCIATED) { clearOverlay(); return InputEngine.Result.enter(); }
         if (overlay != Overlay.NONE) return selectHighlightedCandidate();
+        if (isTouchSmartComposition() && hasComposition()) {
+            // A local composition consumes this Enter, including a candidate selection.
+            InputEngine.Result result = key("return");
+            if (lastError == null && hasComposition() && !hasPendingPhoneticReading()
+                    && text("reading").isEmpty()) {
+                result = mergeEffects(result, finishCompositionForInputHandoff());
+            }
+            return new InputEngine.Result(result.committedText(), result.deleteBeforeCursor(),
+                    false, result.discardComposingText());
+        }
         if (hasPendingPhoneticReading()) {
             InputEngine.Result result = offerAssociated(key("return"));
             return new InputEngine.Result(result.committedText(), result.deleteBeforeCursor(),
                     lastError == null && !hasPendingPhoneticReading(), result.discardComposingText());
-        }
-        if (isTouchSmartComposition() && hasComposition()) {
-            InputEngine.Result result = finishCompositionForInputHandoff();
-            return new InputEngine.Result(result.committedText(), result.deleteBeforeCursor(), lastError == null, result.discardComposingText());
         }
         if (!hasComposition() && displayedCandidates().isEmpty()) return InputEngine.Result.enter();
         return offerAssociated(key("return"));
@@ -426,7 +497,13 @@ final class GuanyinmaInputEngine implements InputEngine {
     @Override public InputEngine.Result escape() {
         if (overlay != Overlay.NONE) { clearOverlay(); return InputEngine.Result.update(); }
         if (!hardwareSmartEditing) { boolean had = hasComposition(); reset(); return had && lastError == null ? InputEngine.Result.discardComposition() : InputEngine.Result.update(); }
-        return key("escape");
+        boolean hadComposition = hasComposition();
+        InputEngine.Result result = key("escape");
+        // Finishing an Android marked range preserves its text. Replace the
+        // range only when Escape actually cancelled the core composition.
+        return new InputEngine.Result(result.committedText(), result.deleteBeforeCursor(), result.sendEnter(),
+                result.discardComposingText() || (hadComposition && lastError == null
+                        && !hasComposition() && result.committedText().isEmpty()));
     }
     @Override public InputEngine.Result selectDisplayedCandidate(int index) {
         List<String> values = displayedCandidates();
@@ -473,12 +550,40 @@ final class GuanyinmaInputEngine implements InputEngine {
             result.addAll(provisional.subList(0, Math.min(remaining, provisional.size())));
             return List.copyOf(result);
         }
-        text("reading").codePoints().forEach(point -> {
-            String value = new String(Character.toChars(point));
-            if (result.size() < cellCount) result.add(value); else result.set(cellCount - 1, result.get(cellCount - 1) + value);
-        });
         return List.copyOf(result);
     }
+    List<String> localSmartReadings() {
+        if (!isTouchSmartComposition()) return List.of();
+        if (snapshot.has("local_readings")) return List.copyOf(strings(array("local_readings")));
+        ArrayList<String> labels = new ArrayList<>();
+        for (String query : strings(array("readings"))) {
+            if (query.length() != 2) { labels.add(""); continue; }
+            String label = readingLabels.get(query);
+            if (label == null) {
+                try {
+                    JSONObject request = object("operation", "decode", "qstring", query,
+                            "options", object("separator", "space", "query", "canonical"));
+                    label = new JSONObject(nativeSession.readingForQuery(request.toString())).getString("reading");
+                    if (readingLabels.size() >= 256) readingLabels.clear();
+                    readingLabels.put(query, label);
+                } catch (JSONException error) { throw new IllegalStateException("Invalid reading display", error); }
+            }
+            labels.add(label);
+        }
+        // Pending continuous input is displayed verbatim: only Rust determines syllable boundaries.
+        if (!text("reading").isEmpty()) labels.add(text("reading"));
+        return List.copyOf(labels);
+    }
+
+    /** Keyboard-only unmatched reading; Rust supplies the syllable boundaries. */
+    String pendingSmartReading() {
+        if (!isTouchSmartComposition()) return "";
+        if (!usesTouchPhoneticGrid()) return readingText();
+        List<String> readings = localSmartReadings();
+        int matched = Math.min(touchSmartCells().size(), readings.size());
+        return String.join("", readings.subList(matched, readings.size()));
+    }
+
     private List<String> provisionalPhoneticCells() {
         JSONArray cells = snapshot.optJSONArray("phonetic_grid");
         return cells == null ? List.of() : strings(cells);
@@ -574,7 +679,8 @@ final class GuanyinmaInputEngine implements InputEngine {
     }
 
     private InputEngine.Result operateAfterPhoneticHandoff(JSONObject operation) {
-        if (!hasPendingPhoneticReading()) return operate(operation);
+        if (!hasPendingPhoneticReading()
+                && !(isTouchSmartComposition() && !text("reading").isEmpty())) return operate(operation);
         InputEngine.Result finished = finishCompositionForInputHandoff();
         return lastError == null ? mergeEffects(finished, operate(operation)) : finished;
     }
@@ -586,6 +692,9 @@ final class GuanyinmaInputEngine implements InputEngine {
     }
 
     @Override public InputEngine.Result finishCompositionForInputHandoff() {
+        if (isTouchSmartComposition() && !hasPendingPhoneticReading() && !text("reading").isEmpty()) {
+            return finishCompositionForKeyboardHide();
+        }
         if (hasPendingPhoneticReading()) {
             // Finish the usable Smart text and discard unresolved raw phonetics.
             InputEngine.Result result = operate(object("type", "finish_composition",

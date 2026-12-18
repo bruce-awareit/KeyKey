@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(KeyKeyWindowsTsf VERSION 1.5.1 LANGUAGES C CXX)
+project(KeyKeyWindowsTsf VERSION 1.5.6 LANGUAGES C CXX)
 
 set(KEYKEY_VERSION_TWEAK 0)
 if(NOT "${PROJECT_VERSION_TWEAK}" STREQUAL "")
@@ -136,10 +136,21 @@ target_include_directories(keykey_core PUBLIC
 )
 target_link_libraries(keykey_core PUBLIC keykey_third_party shcore)
 find_program(KEYKEY_CARGO_EXECUTABLE cargo REQUIRED)
-if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+string(TOLOWER "${CMAKE_GENERATOR_PLATFORM}" KEYKEY_TARGET_ARCHITECTURE)
+if(NOT KEYKEY_TARGET_ARCHITECTURE)
+    string(TOLOWER "${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}" KEYKEY_TARGET_ARCHITECTURE)
+endif()
+if(KEYKEY_TARGET_ARCHITECTURE STREQUAL "arm64")
+    set(KEYKEY_RUST_TARGET aarch64-pc-windows-msvc)
+    set(KEYKEY_SETTINGS_RID win-arm64)
+elseif(KEYKEY_TARGET_ARCHITECTURE MATCHES "^(x64|amd64)$")
     set(KEYKEY_RUST_TARGET x86_64-pc-windows-msvc)
-else()
+    set(KEYKEY_SETTINGS_RID win-x64)
+elseif(KEYKEY_TARGET_ARCHITECTURE MATCHES "^(win32|x86)$")
     set(KEYKEY_RUST_TARGET i686-pc-windows-msvc)
+    set(KEYKEY_SETTINGS_RID win-x86)
+else()
+    message(FATAL_ERROR "Unsupported Windows target architecture: ${KEYKEY_TARGET_ARCHITECTURE}")
 endif()
 set(KEYKEY_RUST_BUILD "${CMAKE_CURRENT_BINARY_DIR}/guanyinma")
 set(KEYKEY_RUST_LIBRARY "${KEYKEY_RUST_BUILD}/${KEYKEY_RUST_TARGET}/release/guanyinma.lib")
@@ -255,11 +266,6 @@ target_link_libraries(KeyKeySettingsBackend PRIVATE
     uuid
 )
 find_program(KEYKEY_DOTNET_EXECUTABLE dotnet REQUIRED)
-if(CMAKE_SIZEOF_VOID_P EQUAL 8)
-    set(KEYKEY_SETTINGS_RID win-x64)
-else()
-    set(KEYKEY_SETTINGS_RID win-x86)
-endif()
 file(GLOB KEYKEY_SETTINGS_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/SettingsModern/*.cs"
     "${CMAKE_CURRENT_SOURCE_DIR}/SettingsModern/*.xaml"
@@ -281,6 +287,26 @@ set_target_properties(KeyKeyTsf PROPERTIES
     OUTPUT_NAME "KeyKeyTsf"
     PREFIX ""
 )
+
+if(KEYKEY_TARGET_ARCHITECTURE STREQUAL "arm64")
+    # The COM registry is shared by ARM64 and x64 on Windows on Arm. A pure
+    # forwarder chooses the matching implementation without an ARM64EC core.
+    set(KEYKEY_ARM64X_FORWARDER "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/KeyKeyTsf_arm64x.dll")
+    add_custom_command(OUTPUT "${KEYKEY_ARM64X_FORWARDER}"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/Build-Arm64XForwarder.py"
+            --compiler "${CMAKE_CXX_COMPILER}" --linker "${CMAKE_LINKER}" --librarian "${CMAKE_AR}"
+            --exports "${CMAKE_CURRENT_SOURCE_DIR}/KeyKeyTsf.def"
+            --output "${KEYKEY_ARM64X_FORWARDER}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/Build-Arm64XForwarder.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/KeyKeyTsf.def"
+        VERBATIM)
+    add_custom_target(KeyKeyTsfArm64X ALL DEPENDS "${KEYKEY_ARM64X_FORWARDER}")
+    add_dependencies(KeyKeyTsf KeyKeyTsfArm64X)
+    add_custom_command(TARGET KeyKeyTsf POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:KeyKeyTsf>"
+            "$<TARGET_FILE_DIR:KeyKeyTsf>/KeyKeyTsf_arm64.dll"
+        VERBATIM)
+endif()
 
 file(GLOB KEYKEY_DEPLOYMENT_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/Deployment/*.cs"
@@ -365,6 +391,7 @@ if(BUILD_TESTING)
     target_compile_options(KeyKeyPopupLifecycleTest PRIVATE /utf-8)
     target_link_libraries(KeyKeyPopupLifecycleTest PRIVATE keykey_core ole32 oleaut32 uuid advapi32 gdi32 shell32 shcore user32 d2d1 dwrite uxtheme dwmapi)
     add_test(NAME KeyKeyPopupLifecycle COMMAND KeyKeyPopupLifecycleTest)
+    add_test(NAME KeyKeyCandidateThemes COMMAND KeyKeyPopupLifecycleTest --candidate-theme)
     set_tests_properties(KeyKeyPopupLifecycle PROPERTIES RUN_SERIAL TRUE)
     add_executable(KeyKeyTsfOutputBehaviorTest TsfOutputBehaviorTest.cpp
         LangBarButton.cpp TextService.cpp CandidateWindow.cpp SymbolPanel.cpp
@@ -379,6 +406,7 @@ if(BUILD_TESTING)
     add_test(NAME KeyKeyGuanyinmaTsfHostEffects COMMAND KeyKeyTsfOutputBehaviorTest --guanyinma)
     set_tests_properties(KeyKeyGuanyinmaTsfHostEffects PROPERTIES RUN_SERIAL TRUE)
     add_test(NAME KeyKeyCapsLockModes COMMAND KeyKeyTsfOutputBehaviorTest --caps-lock)
+    add_test(NAME KeyKeyShiftToggleBehavior COMMAND KeyKeyTsfOutputBehaviorTest --shift-toggle)
     add_test(NAME KeyKeySymbolPaletteRouting COMMAND KeyKeyTsfOutputBehaviorTest --symbol-routing)
     add_test(NAME KeyKeySymbolPaletteReopen COMMAND KeyKeyTsfOutputBehaviorTest --symbol-reopen)
     add_test(NAME KeyKeySymbolPaletteWorkerThread COMMAND KeyKeyTsfOutputBehaviorTest --symbol-worker-thread)
@@ -401,7 +429,7 @@ if(BUILD_TESTING)
     target_compile_options(KeyKeyEngineAdvancedSettingsTest PRIVATE /utf-8)
     target_link_libraries(KeyKeyEngineAdvancedSettingsTest PRIVATE keykey_core shell32 user32)
     add_dependencies(KeyKeyEngineAdvancedSettingsTest keykey_database_deploy)
-    foreach(mode custom hsu eten26 invalid four-output)
+    foreach(mode custom hsu eten26 invalid four-output omit-tone)
         add_test(NAME KeyKeyEngineAdvanced-${mode} COMMAND KeyKeyEngineAdvancedSettingsTest ${mode})
     endforeach()
     add_executable(KeyKeySymbolPanelTest SymbolPanelTest.cpp SymbolPanel.cpp)
@@ -473,6 +501,21 @@ if(BUILD_TESTING)
     target_link_libraries(KeyKeyTsfRegistrationIntegrationTest PRIVATE ole32 uuid advapi32)
     add_dependencies(KeyKeyTsfRegistrationIntegrationTest KeyKeyTsf)
     add_test(NAME KeyKeyTsfRegistrationIsolated COMMAND KeyKeyTsfRegistrationIntegrationTest)
+    if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+        add_executable(KeyKeyArm64XForwarderTest Arm64XForwarderTest.cpp)
+        target_compile_features(KeyKeyArm64XForwarderTest PRIVATE cxx_std_17)
+        target_compile_options(KeyKeyArm64XForwarderTest PRIVATE /utf-8 /W4)
+        target_link_libraries(KeyKeyArm64XForwarderTest PRIVATE ole32 uuid advapi32)
+        add_dependencies(KeyKeyArm64XForwarderTest KeyKeyTsf)
+    endif()
+    if(KEYKEY_TARGET_ARCHITECTURE STREQUAL "arm64")
+        target_compile_definitions(KeyKeyTsfRegistrationIntegrationTest PRIVATE
+            KEYKEY_TSF_TEST_DLL=L\"KeyKeyTsf_arm64x.dll\")
+        add_test(NAME KeyKeyArm64XForwarderStructure COMMAND KeyKeyArm64XForwarderTest
+            "$<TARGET_FILE_DIR:KeyKeyTsf>/KeyKeyTsf_arm64x.dll")
+        add_test(NAME KeyKeyArm64XForwarderRuntime COMMAND KeyKeyArm64XForwarderTest
+            "$<TARGET_FILE_DIR:KeyKeyTsf>/KeyKeyTsf_arm64x.dll" --runtime)
+    endif()
 
     add_executable(KeyKeyEngineSmokeTest EngineSmokeTest.cpp)
     target_compile_features(KeyKeyEngineSmokeTest PRIVATE cxx_std_17)
@@ -499,6 +542,7 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME KeyKeyEngineBopomofo COMMAND KeyKeyEngineSmokeTest legacy)
     add_test(NAME KeyKeyEngineNumpad COMMAND KeyKeyEngineSmokeTest numpad)
+    add_test(NAME KeyKeyEngineKeypadSelection COMMAND KeyKeyEngineSmokeTest numpad-select)
     add_test(NAME KeyKeyEngineEscapeKeep COMMAND KeyKeyEngineSmokeTest keep)
     add_test(NAME KeyKeyEngineEscapeClear COMMAND KeyKeyEngineSmokeTest clear)
     add_executable(KeyKeyGuanyinmaIntegrationTest GuanyinmaWindowsIntegrationTest.cpp
@@ -547,14 +591,33 @@ if(BUILD_TESTING)
             --project "${CMAKE_CURRENT_SOURCE_DIR}/SettingsModern.Tests/SettingsModern.Tests.csproj"
             --configuration Release)
     if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+        set(KEYKEY_SETTINGS_TEST_RUNTIME)
+        if(KEYKEY_TARGET_ARCHITECTURE STREQUAL "arm64")
+            set(KEYKEY_SETTINGS_TEST_RUNTIME --runtime win-arm64 --self-contained true)
+        endif()
         add_test(NAME KeyKeySettingsWpfControls
             COMMAND "${KEYKEY_DOTNET_EXECUTABLE}" run
                 --project "${CMAKE_CURRENT_SOURCE_DIR}/SettingsModern.UiTests/SettingsModern.UiTests.csproj"
-                --configuration Release "--property:KeyKeyRuntimeDirectory=$<TARGET_FILE_DIR:KeyKeyTsf>")
+                --configuration Release ${KEYKEY_SETTINGS_TEST_RUNTIME} "--property:KeyKeyRuntimeDirectory=$<TARGET_FILE_DIR:KeyKeyTsf>")
+        add_test(NAME KeyKeyShiftToggleSettingsControls
+            COMMAND "${KEYKEY_DOTNET_EXECUTABLE}" run
+                --project "${CMAKE_CURRENT_SOURCE_DIR}/SettingsModern.UiTests/SettingsModern.UiTests.csproj"
+                --configuration Release ${KEYKEY_SETTINGS_TEST_RUNTIME} "--property:KeyKeyRuntimeDirectory=$<TARGET_FILE_DIR:KeyKeyTsf>"
+                -- --shift-toggle)
+        add_test(NAME KeyKeyCapsLockSettingsControls
+            COMMAND "${KEYKEY_DOTNET_EXECUTABLE}" run
+                --project "${CMAKE_CURRENT_SOURCE_DIR}/SettingsModern.UiTests/SettingsModern.UiTests.csproj"
+                --configuration Release ${KEYKEY_SETTINGS_TEST_RUNTIME} "--property:KeyKeyRuntimeDirectory=$<TARGET_FILE_DIR:KeyKeyTsf>"
+                -- --caps-lock)
+        add_test(NAME KeyKeyAppearanceSettingsControls
+            COMMAND "${KEYKEY_DOTNET_EXECUTABLE}" run
+                --project "${CMAKE_CURRENT_SOURCE_DIR}/SettingsModern.UiTests/SettingsModern.UiTests.csproj"
+                --configuration Release ${KEYKEY_SETTINGS_TEST_RUNTIME} "--property:KeyKeyRuntimeDirectory=$<TARGET_FILE_DIR:KeyKeyTsf>"
+                -- --appearance)
         add_test(NAME KeyKeyGuanyinmaSettingsControls
             COMMAND "${KEYKEY_DOTNET_EXECUTABLE}" run
                 --project "${CMAKE_CURRENT_SOURCE_DIR}/SettingsModern.UiTests/SettingsModern.UiTests.csproj"
-                --configuration Release "--property:KeyKeyRuntimeDirectory=$<TARGET_FILE_DIR:KeyKeyTsf>"
+                --configuration Release ${KEYKEY_SETTINGS_TEST_RUNTIME} "--property:KeyKeyRuntimeDirectory=$<TARGET_FILE_DIR:KeyKeyTsf>"
                 -- --guanyinma-data)
     endif()
 

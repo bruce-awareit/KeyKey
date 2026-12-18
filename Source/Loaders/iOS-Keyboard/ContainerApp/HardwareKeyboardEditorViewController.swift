@@ -221,6 +221,8 @@ final class HardwareKeyboardEditorViewController: UIViewController {
     private var candidateButtonHeightConstraints: [NSLayoutConstraint] = []
     private var compactableButtonHeightConstraints: [NSLayoutConstraint] = []
     private var outputHeightConstraint: NSLayoutConstraint?
+    private var compactPortraitHeightConstraint: NSLayoutConstraint?
+    private var compactOutputMinimumHeightConstraint: NSLayoutConstraint?
     private var portraitCandidateWidthConstraint: NSLayoutConstraint?
     private var landscapeInputWidthConstraint: NSLayoutConstraint?
     private var landscapeCandidateWidthConstraint: NSLayoutConstraint?
@@ -239,14 +241,16 @@ final class HardwareKeyboardEditorViewController: UIViewController {
     private let sharedDefaults = UserDefaults(
         suiteName: KeyboardPreferenceStore.appGroupIdentifier
     )
-    private lazy var phraseSettings = PhraseSettings(sharedDefaults: sharedDefaults)
-    private lazy var methodSettings = ChineseInputMethodSettings(sharedDefaults: sharedDefaults)
-    private lazy var simplifiedOutputSettings = SimplifiedChineseOutputSettings(sharedDefaults: sharedDefaults)
+    private lazy var phraseSettings = PhraseSettings(sharedDefaults: sharedDefaults, applyDefaultsProfile: .physical)
+    private lazy var methodSettings = ChineseInputMethodSettings(sharedDefaults: sharedDefaults, profile: .physical)
+    private lazy var simplifiedOutputSettings = SimplifiedChineseOutputSettings(sharedDefaults: sharedDefaults, profile: .physical)
     private lazy var compositionModeSettings = BopomofoCompositionModeSettings(
-        sharedDefaults: sharedDefaults
+        sharedDefaults: sharedDefaults, profile: .physical
     )
-    private lazy var layoutSettings = BopomofoKeyboardLayoutSettings(sharedDefaults: sharedDefaults)
-    private lazy var spaceSettings = SmartMandarinSpaceSettings(sharedDefaults: sharedDefaults)
+    private lazy var layoutSettings = BopomofoKeyboardLayoutSettings(sharedDefaults: sharedDefaults, profile: .physical)
+    private lazy var spaceSettings = SmartMandarinSpaceSettings(sharedDefaults: sharedDefaults, profile: .physical)
+    private lazy var toneSettings = SmartMandarinToneOmissionSettings(sharedDefaults: sharedDefaults, profile: .physical)
+    private lazy var typingSettings = KeyboardTypingSettings(sharedDefaults: sharedDefaults, profile: .physical)
     private var committedText = ""
     private var insertionCharacterIndex = 0
     private var displayedCaretUTF16Offset = 0
@@ -275,6 +279,11 @@ final class HardwareKeyboardEditorViewController: UIViewController {
         navigationItem.rightBarButtonItem?.accessibilityIdentifier = "hardware-editor.help"
         navigationItem.rightBarButtonItem?.accessibilityLabel = "實體鍵盤操作說明"
 
+        let settings = UIBarButtonItem(image: UIImage(systemName: "gearshape"), style: .plain,
+            target: self, action: #selector(openHardwareSettings))
+        settings.accessibilityLabel = "實體鍵盤調整設定"
+        settings.accessibilityIdentifier = "hardware-editor.settings"
+        navigationItem.rightBarButtonItems = [settings, navigationItem.rightBarButtonItem!]
         configureViews()
         loadEngine()
         observeKeyboardConnection()
@@ -291,8 +300,7 @@ final class HardwareKeyboardEditorViewController: UIViewController {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         if let engine {
-            apply(engine.setKeyboardLayout(layoutSettings.layout))
-            engine.spaceSelectsCandidates = spaceSettings.enabled
+            engine.applyPreferencesWhenReady(currentPreferences)
             do { try engine.refreshUserPhrases(from: guanyinmaPhraseData) }
             catch { transientStatus = "Guanyinma 自訂詞同步失敗：\(error.localizedDescription)" }
         }
@@ -490,6 +498,16 @@ final class HardwareKeyboardEditorViewController: UIViewController {
             greaterThanOrEqualTo: scrollView.frameLayoutGuide.heightAnchor,
             constant: traitCollection.userInterfaceIdiom == .pad ? -36 : -16
         )
+        // Compact phones keep the candidate list and editing controls visible.
+        // Let the output shrink first; if its readable minimum cannot fit, the
+        // content may still scroll rather than compressing fixed-size controls.
+        compactPortraitHeightConstraint = mainStack.heightAnchor.constraint(
+            lessThanOrEqualTo: scrollView.frameLayoutGuide.heightAnchor, constant: -16
+        )
+        compactPortraitHeightConstraint?.priority = UILayoutPriority(749)
+        compactOutputMinimumHeightConstraint = outputView.heightAnchor.constraint(
+            greaterThanOrEqualToConstant: 0
+        )
         updateAdaptiveLayout(isLandscape: view.bounds.width > view.bounds.height)
     }
 
@@ -523,6 +541,12 @@ final class HardwareKeyboardEditorViewController: UIViewController {
             candidateButtonHeightConstraints.forEach { $0.constant = candidateRowHeight }
         }
 
+        let outputInsets = outputView.textContainerInset
+        compactOutputMinimumHeightConstraint?.constant = ceil(
+            UIFont.preferredFont(forTextStyle: .body).lineHeight * 2
+                + outputInsets.top + outputInsets.bottom
+        )
+
         guard usesLandscapeLayout != isLandscape
                 || usesCompactPortraitLayout != isCompactPortrait
         else { return }
@@ -540,6 +564,8 @@ final class HardwareKeyboardEditorViewController: UIViewController {
         landscapeScrollBottomConstraint?.isActive = false
         landscapeMinimumHeightConstraint?.isActive = false
         outputHeightConstraint?.isActive = false
+        compactPortraitHeightConstraint?.isActive = false
+        compactOutputMinimumHeightConstraint?.isActive = false
 
         for item in [
             inputColumn, candidateList, controlsColumn, candidateWorkspace, actionsStack
@@ -618,7 +644,10 @@ final class HardwareKeyboardEditorViewController: UIViewController {
             outputHeightConstraint?.constant = isCompactPortrait
                 ? 160
                 : (traitCollection.userInterfaceIdiom == .pad ? 340 : 220)
+            outputHeightConstraint?.priority = isCompactPortrait ? .defaultLow : .required
             outputHeightConstraint?.isActive = true
+            compactPortraitHeightConstraint?.isActive = isCompactPortrait
+            compactOutputMinimumHeightConstraint?.isActive = isCompactPortrait
             NSLayoutConstraint.activate(portraitActionConstraints)
             compactableButtonHeightConstraints.forEach { $0.constant = 38 }
             optionalNavigationControls.forEach { $0.isHidden = false }
@@ -916,6 +945,22 @@ final class HardwareKeyboardEditorViewController: UIViewController {
         actionsStack.distribution = .fillEqually
     }
 
+    private var currentPreferences: KeyboardInputPreferences {
+        let method = methodSettings.method
+        return KeyboardInputPreferences(method: method, layout: layoutSettings.layout,
+            tableOptions: methodSettings.options(for: method), spaceSelectsCandidates: spaceSettings.enabled,
+            omitsTones: toneSettings.enabled, typingOptions: typingSettings.options)
+    }
+    @objc private func openHardwareSettings() {
+        let controller = KeyboardProfileSettingsViewController(profile: .physical, writesShared: false)
+        controller.settingsDidChange = { [weak self] in
+            guard let self else { return }
+            self.engine?.applyPreferencesWhenReady(self.currentPreferences)
+            self.refresh()
+        }
+        present(UINavigationController(rootViewController: controller), animated: true)
+    }
+
     private func loadEngine() {
         guard let url = embeddedDatabaseURL() else {
             transientStatus = "找不到內嵌字庫，請重新安裝 App。"
@@ -950,6 +995,7 @@ final class HardwareKeyboardEditorViewController: UIViewController {
                 keyboardLayout: layoutSettings.layout,
                 tableOptions: methodSettings.options(for: methodSettings.method),
                 spaceSelectsCandidates: spaceSettings.enabled,
+                omitsTones: toneSettings.enabled, typingOptions: typingSettings.options,
                 associatedPhrases: phrases,
                 candidateFilter: CandidateGlyphSupport.shared.canDisplay
             )
@@ -1168,7 +1214,10 @@ final class HardwareKeyboardEditorViewController: UIViewController {
         _ button: UIButton, number: Int, text: String?, highlighted: Bool
     ) {
         var configuration = UIButton.Configuration.plain()
-        configuration.title = text.map { "\(number)  \($0)" } ?? "\(number)"
+        let keys = engine?.isShowingSmartCandidates == true
+            ? engine!.typingOptions.candidateSelectionKeys : "123456789"
+        let hint = number <= keys.count ? String(Array(keys)[number - 1]) : ""
+        configuration.title = text.map { "\(hint)  \($0)" } ?? hint
         configuration.contentInsets = NSDirectionalEdgeInsets(
             top: 4, leading: 10, bottom: 4, trailing: 10
         )
@@ -1836,14 +1885,23 @@ extension HardwareKeyboardEditorViewController: HardwareKeyboardCaptureViewDeleg
 
         switch mapped {
         case let .character(character):
-            if let index = StandardHardwareKeyMapper.candidateIndex(
-                forHIDUsage: usage,
-                modifiers: modifiers,
-                showingAssociatedPhrases: engine.isShowingAssociatedPhrases
-            ), engine.displayedCandidates.indices.contains(index) {
+            let keypadIndex = !engine.isShowingAssociatedPhrases ? StandardHardwareKeyMapper.keypadCandidateIndex(
+                forHIDUsage: usage, enabled: engine.typingOptions.keypadSelectionEnabled,
+                method: engine.chineseInputMethod, smartKeys: engine.typingOptions.candidateSelectionKeys,
+                modifiers: modifiers) : nil
+            let ordinaryIndex: Int?
+            if engine.isShowingSmartCandidates {
+                ordinaryIndex = !(0x59...0x62).contains(usage) && !modifiers.contains(.shift)
+                    ? Array(engine.typingOptions.candidateSelectionKeys).firstIndex(of: character) : nil
+            } else {
+                ordinaryIndex = StandardHardwareKeyMapper.candidateIndex(forHIDUsage: usage,
+                    modifiers: modifiers, showingAssociatedPhrases: engine.isShowingAssociatedPhrases)
+            }
+            if let index = keypadIndex ?? ordinaryIndex,
+               engine.displayedCandidates.indices.contains(index) {
                 apply(engine.selectDisplayedCandidate(index))
             } else {
-                apply(engine.handleHardwareCharacter(character), widenASCII: true)
+                apply(engine.handleHardwareCharacter(character, modifiers: modifiers), widenASCII: true)
             }
         case .returnKey:
             apply(engine.enter())

@@ -4,9 +4,8 @@ import UIKit
 /// The extension's entry point. It owns the engine, renders through
 /// `KeyboardView`, and is the only place that touches the document.
 ///
-/// Touch Smart Mandarin mirrors completed characters as ordinary host text so
-/// the document keeps them if iOS dismisses the keyboard without a callback.
-/// Tone-omission readings and other Bopomofo modes use marked host text.
+/// Touch Smart Mandarin mirrors its Chinese preview as ordinary host text.
+/// Raw phonetics stay in the single keyboard row; other methods use marked text.
 final class KeyboardViewController: UIInputViewController {
     #if DEBUG && targetEnvironment(simulator) && compiler(>=6.4)
     private var geometryProbe: AnyObject?
@@ -14,6 +13,9 @@ final class KeyboardViewController: UIInputViewController {
     private var engine: KeyboardInputEngine?
     private var loadFailure: String?
     private var keyboardView: KeyboardView?
+    private var numericView: NumericKeypadView?
+    private var numericKeypad = NumericKeypadState()
+    private lazy var numericSettings = NumericKeypadSettings(sharedDefaults: sharedDefaults)
     private var statusOverride: String?
     private var heightConstraint: NSLayoutConstraint?
     private var keyboardTopConstraint: NSLayoutConstraint?
@@ -45,8 +47,8 @@ final class KeyboardViewController: UIInputViewController {
     private lazy var clickSettings = KeyboardClickSettings(sharedDefaults: sharedDefaults)
     private lazy var layoutSettings = BopomofoKeyboardLayoutSettings(sharedDefaults: sharedDefaults)
     private lazy var spaceSettings = SmartMandarinSpaceSettings(sharedDefaults: sharedDefaults)
+    private lazy var typingSettings = KeyboardTypingSettings(sharedDefaults: sharedDefaults)
     private lazy var toneOmissionSettings = SmartMandarinToneOmissionSettings(sharedDefaults: sharedDefaults)
-    private var pendingToneOmission: Bool?
     private lazy var learningResetRequest = KeyboardLearningResetRequest(
         sharedDefaults: sharedDefaults
     )
@@ -57,8 +59,8 @@ final class KeyboardViewController: UIInputViewController {
     private var markedReadingUpdateGeneration: UInt = 0
     private var activeDocumentIdentifier: UUID?
     private var hasMarkedText = false
-    private var markedTouchReading = ""
     private var touchHostText = TouchSmartHostTextState()
+    private var touchHostContext: TouchSmartHostTextState.Context?
     private var fieldPolicy = InputFieldPolicy.default
     private var fieldPolicyUnlocked = false
     private var returnKeyPolicy = ReturnKeyPolicy(hint: .default)
@@ -96,6 +98,7 @@ final class KeyboardViewController: UIInputViewController {
             keyboard.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
         self.keyboardView = keyboard
+        numericView = keyboard.numericKeypadView
 
         let height = view.heightAnchor.constraint(
             equalToConstant: KeyboardMetrics.portrait.contentHeight
@@ -279,24 +282,22 @@ final class KeyboardViewController: UIInputViewController {
             fontSize: profileSettings.fontSize, deleteShiftPosition: profileSettings.deleteShiftPosition)
     }
 
+    private var currentPreferences: KeyboardInputPreferences {
+        let method = methodSettings.method
+        return KeyboardInputPreferences(method: method, layout: layoutSettings.layout,
+            tableOptions: methodSettings.options(for: method, virtualKeyboard: true),
+            spaceSelectsCandidates: spaceSettings.enabled, omitsTones: toneOmissionSettings.enabled,
+            typingOptions: typingSettings.options)
+    }
+
     private func refreshAppSettings() {
         updateActiveSimplifiedOutput(simplifiedOutputSettings.enabled)
         keyboardView?.setLayoutProfile(profileSettings.profile)
         refreshLayoutOptions()
         candidateColor = candidateColorSettings.color
         inputClicksEnabled = clickSettings.enabled
-        if let engine {
-            apply(engine.setChineseInputMethod(methodSettings.method))
-            let nextOptions = methodSettings.options(for: engine.chineseInputMethod, virtualKeyboard: true)
-            if engine.tableOptions != nextOptions { apply(engine.finishCompositionForInputHandoff()) }
-            engine.tableOptions = nextOptions
-        }
         applyPhraseSelection(phraseSettings.enabledCollections)
-        if let engine {
-            apply(engine.setKeyboardLayout(layoutSettings.layout))
-            engine.spaceSelectsCandidates = spaceSettings.enabled
-            pendingToneOmission = toneOmissionSettings.enabled
-        }
+        if let engine { engine.applyPreferencesWhenReady(currentPreferences) }
         applyLearningResetRequests()
         if let engine {
             do { try engine.refreshUserPhrases(from: guanyinmaPhraseData) }
@@ -324,7 +325,6 @@ final class KeyboardViewController: UIInputViewController {
         if reset {
             discardMarkedText()
             engine?.reset()
-            touchHostText.reset()
         }
     }
 
@@ -393,32 +393,20 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     override func viewWillDisappear(_ animated: Bool) {
-        if let engine { apply(engine.finishCompositionForInputHandoff()) }
+        if synchronizeTouchSmartHost(acceptsFreshKey: false), let engine {
+            apply(engine.finishCompositionForInputHandoff())
+        }
         super.viewWillDisappear(animated)
         keyboardView?.cancelBackspaceRepeat()
+        numericView?.cancelPresses()
         resetInputState()
         settingsPanel?.removeFromSuperview()
         settingsPanel = nil
         finishEditingKeyboardHeight(save: false)
     }
 
-    override func textWillChange(_ textInput: UITextInput?) {
-        if !documentMutationGuard.isActive { commitPendingTouchSmartComposition() }
-        super.textWillChange(textInput)
-    }
-
-    override func selectionWillChange(_ textInput: UITextInput?) {
-        if !documentMutationGuard.isActive { commitPendingTouchSmartComposition() }
-        super.selectionWillChange(textInput)
-    }
-
     @objc private func commitBeforeInputModeSwitch() {
         if let engine { apply(engine.finishCompositionForInputHandoff()) }
-    }
-
-    private func commitPendingTouchSmartComposition() {
-        guard let engine, engine.isTouchSmartComposition, engine.hasComposition else { return }
-        apply(engine.finishCompositionForInputHandoff())
     }
 
     override func textDidChange(_ textInput: UITextInput?) {
@@ -439,6 +427,10 @@ final class KeyboardViewController: UIInputViewController {
         // is no longer trustworthy. Mutations initiated below are ignored so a
         // committed character can still leave its associated phrases up.
         guard documentChanged || !documentMutationGuard.isActive else { return }
+        if !documentChanged, engine?.isTouchSmartComposition == true {
+            synchronizeTouchSmartHost(acceptsFreshKey: false)
+            return
+        }
         abandonDocumentComposition()
     }
 
@@ -468,7 +460,6 @@ final class KeyboardViewController: UIInputViewController {
         cancelScheduledMarkedReadingUpdate()
         documentMutationGuard.invalidate()
         hasMarkedText = false
-        markedTouchReading = ""
         resetInputState(discardDocumentComposition: false)
     }
 
@@ -504,7 +495,7 @@ final class KeyboardViewController: UIInputViewController {
                 keyboardLayout: layoutSettings.layout,
                 tableOptions: methodSettings.options(for: methodSettings.method, virtualKeyboard: true),
                 spaceSelectsCandidates: spaceSettings.enabled,
-                omitsTones: toneOmissionSettings.enabled,
+                omitsTones: toneOmissionSettings.enabled, typingOptions: typingSettings.options,
                 associatedPhrases: phrases,
                 candidateFilter: CandidateGlyphSupport.shared.canDisplay
             )
@@ -532,6 +523,7 @@ final class KeyboardViewController: UIInputViewController {
     private func showSettingsPanel() {
         guard settingsPanel == nil, heightEditor == nil else { return }
         keyboardView?.cancelBackspaceRepeat()
+        numericView?.cancelPresses()
         let panel = SettingsPanel(
             inputClicksEnabled: inputClicksEnabled, candidateColor: candidateColor,
             compositionMode: engine?.bopomofoCompositionMode ?? .smart,
@@ -543,7 +535,8 @@ final class KeyboardViewController: UIInputViewController {
             layoutProfile: profileSettings.profile,
             keycapArea: profileSettings.keycapArea,
             fontSize: profileSettings.fontSize,
-            deleteShiftPosition: profileSettings.deleteShiftPosition
+            deleteShiftPosition: profileSettings.deleteShiftPosition,
+            numericKeypadEnabled: numericSettings.enabled, computerNumericKeypad: numericSettings.computer
         )
         panel.delegate = self
         panel.translatesAutoresizingMaskIntoConstraints = false
@@ -639,6 +632,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func refresh() {
+        if engine?.hasComposition != true { simplifiedOutputEnabled = simplifiedOutputSettings.enabled }
         guard let keyboardView else { return }
         guard let engine else {
             var state = KeyboardView.State()
@@ -646,15 +640,12 @@ final class KeyboardViewController: UIInputViewController {
             keyboardView.apply(state)
             return
         }
-        if let pendingToneOmission, !engine.hasComposition, !engine.hasPendingPhoneticInput {
-            engine.omitsTones = pendingToneOmission
-            self.pendingToneOmission = nil
-        }
         var state = KeyboardView.State()
         state.reading = engine.usesTouchPhoneticGrid ? engine.touchSmartHostReading : engine.composingText
         state.smartMode = engine.bopomofoCompositionMode == .smart
             && engine.inputMode == .bopomofo
         state.smartCells = engine.touchSmartCells
+        state.pendingSmartReading = engine.pendingSmartReading
         state.phoneticPending = engine.hasPendingPhoneticInput
         state.phoneticSpaceFirstTone = engine.phoneticSpaceIsFirstTone
         state.smartEditableCount = engine.touchSmartEditableCount
@@ -673,7 +664,13 @@ final class KeyboardViewController: UIInputViewController {
         state.inputClicksEnabled = inputClicksEnabled
         state.candidateColor = candidateColor
         state.supportPromptVisible = supporterState.shouldShowSupportPrompt()
+        numericKeypad.configure(enabled: numericSettings.enabled, computer: numericSettings.computer)
+        numericKeypad.synchronize(mode: engine.inputMode)
+        let showNumeric = numericKeypad.showsKeypad(mode: engine.inputMode)
+        keyboardView.setNumericKeypad(showNumeric, computer: numericKeypad.computer)
+        refreshSystemKeyboardControls()
         keyboardView.apply(state)
+        applyHeight(currentMetrics)
     }
 
     private func updateFieldPolicy() {
@@ -728,14 +725,14 @@ final class KeyboardViewController: UIInputViewController {
         if discardDocumentComposition { discardMarkedText() }
         engine?.reset()
         touchHostText.reset()
+        touchHostContext = nil
         statusOverride = nil
         refresh()
     }
 
     private func apply(_ result: KeyboardInput.Result) {
-        defer { engine?.acknowledgeHostEffects() }
-        if engine?.isTouchSmartComposition == true || !touchHostText.editableText.isEmpty
-            || !markedTouchReading.isEmpty {
+        defer { engine?.acknowledgeHostEffects(); refresh() }
+        if engine?.isTouchSmartComposition == true || !touchHostText.editableText.isEmpty {
             applyTouchSmart(result)
             return
         }
@@ -766,43 +763,112 @@ final class KeyboardViewController: UIInputViewController {
         refresh()
     }
 
+    private func currentTouchHostContext() -> TouchSmartHostTextState.Context? {
+        .init(before: textDocumentProxy.documentContextBeforeInput,
+              after: textDocumentProxy.documentContextAfterInput,
+              selected: textDocumentProxy.selectedText)
+    }
+
+    /// A same-value website redraw keeps the editable tail. An observable
+    /// replacement relinquishes it before another key can delete host text.
+    /// Some Safari replacements provide neither a callback nor fresh context.
+    @discardableResult
+    private func synchronizeTouchSmartHost(acceptsFreshKey: Bool) -> Bool {
+        guard engine?.isTouchSmartComposition == true || !touchHostText.editableText.isEmpty else { return true }
+        let documentChanged = updateDocumentIdentifier()
+        if documentChanged {
+            fieldPolicyUnlocked = false
+            updateFieldPolicy()
+        }
+        let current = currentTouchHostContext()
+        let changed = documentChanged || touchHostText.hostChanged(from: touchHostContext, to: current)
+        if changed { abandonDocumentComposition() }
+        touchHostContext = current
+        return !changed || acceptsFreshKey
+    }
+
     private func applyTouchSmart(_ result: KeyboardInput.Result) {
+        guard synchronizeTouchSmartHost(acceptsFreshKey: false) else { return }
         let committedText = SimplifiedChineseOutputSettings.convertOutputText(
             result.text, enabled: simplifiedOutputEnabled
         )
+        let originalContext = currentTouchHostContext()
+        let originalDocument = currentDocumentIdentifier()
+        var acceptedState = touchHostText
         let edit: TouchSmartHostTextState.Edit
-        if engine?.isTouchSmartComposition == true, engine?.hasComposition == true {
-            // Keep the tracked tail in the same form as the text inserted
-            // into the host so an evicted prefix is never converted twice.
-            let editableText = SimplifiedChineseOutputSettings.convertOutputText(
-                engine?.completedSmartText ?? "", enabled: simplifiedOutputEnabled
+        if let engine, engine.isTouchSmartComposition, engine.hasComposition {
+            // Include the core's Chinese preview in tone-omission mode, but
+            // never readingText/visibleText, which can contain raw phonetics.
+            let chinese = SimplifiedChineseOutputSettings.convertOutputText(
+                engine.touchSmartCells.joined(), enabled: simplifiedOutputEnabled
             )
-            edit = touchHostText.update(to: editableText, evictedPrefix: committedText)
-        } else if engine?.isTouchSmartComposition == true, result.text.isEmpty,
+            edit = acceptedState.update(to: chinese, evictedPrefix: committedText)
+        } else if engine?.isTouchSmartComposition == true, committedText.isEmpty,
                   !result.deletesBackward, !result.sendsReturn {
-            edit = touchHostText.cancel()
+            edit = acceptedState.cancel()
         } else {
-            edit = touchHostText.finish(with: committedText)
+            edit = acceptedState.finish(with: committedText)
         }
-        let reading = engine?.touchSmartHostReading ?? ""
-        if hasMarkedText && (markedTouchReading.isEmpty || reading.isEmpty
-                             || !edit.isEmpty || result.deletesBackward) {
-            // The marked reading follows ordinary Chinese text. Clear it
-            // before inserting an evicted prefix or changing those characters.
-            discardMarkedText()
-        }
-        if !edit.isEmpty || result.deletesBackward {
-            mutateDocument {
-                for _ in 0..<edit.deleteCount { textDocumentProxy.deleteBackward() }
-                if !edit.insertion.isEmpty { textDocumentProxy.insertText(edit.insertion) }
-                if result.deletesBackward { textDocumentProxy.deleteBackward() }
+        let preservedSuffix = originalContext.map {
+            String($0.before.suffix(edit.preservedSuffix.count))
+        } ?? edit.preservedSuffix
+        let suffixOffset = preservedSuffix.utf16.count
+        if edit.deleteCount > 0 || suffixOffset > 0 {
+            guard let originalContext,
+                  originalContext.before.count >= edit.deleteCount + edit.preservedSuffix.count else {
+                abandonDocumentComposition()
+                refresh()
+                return
             }
         }
-        if !reading.isEmpty && reading != markedTouchReading {
-            setMarkedReading(reading)
-            markedTouchReading = reading
+        if !edit.isEmpty || result.deletesBackward || result.sendsReturn {
+            mutateDocument {
+                // Replace only the changed middle, preserving the host's
+                // unchanged whitespace and following text.
+                if !edit.isEmpty, suffixOffset > 0 {
+                    textDocumentProxy.adjustTextPosition(byCharacterOffset: -suffixOffset)
+                }
+                for _ in 0..<edit.deleteCount { textDocumentProxy.deleteBackward() }
+                if !edit.insertion.isEmpty { textDocumentProxy.insertText(edit.insertion) }
+                if !edit.isEmpty, suffixOffset > 0 {
+                    textDocumentProxy.adjustTextPosition(byCharacterOffset: suffixOffset)
+                }
+                if result.deletesBackward { textDocumentProxy.deleteBackward() }
+                if result.sendsReturn { textDocumentProxy.insertText("\n") }
+            }
         }
-        if result.sendsReturn { mutateDocument { textDocumentProxy.insertText("\n") } }
+        let current = currentTouchHostContext()
+        if !acceptedState.editableText.isEmpty {
+            guard let current,
+                  originalDocument == nil || currentDocumentIdentifier() == originalDocument else {
+                abandonDocumentComposition()
+                refresh()
+                return
+            }
+            // The initial empty field can withhold its context until the first
+            // insertion. No old text was replaced: bind only its verified new tail.
+            let expected: TouchSmartHostTextState.Context?
+            if let originalContext {
+                expected = .init(
+                    before: String(originalContext.before.dropLast(edit.deleteCount + edit.preservedSuffix.count))
+                        + edit.insertion + preservedSuffix,
+                    after: originalContext.after, selected: ""
+                )
+            } else if touchHostText.editableText.isEmpty && edit.deleteCount == 0 && suffixOffset == 0 {
+                expected = nil
+            } else {
+                abandonDocumentComposition()
+                refresh()
+                return
+            }
+            guard !acceptedState.hostChanged(from: expected, to: current) else {
+                abandonDocumentComposition()
+                refresh()
+                return
+            }
+        }
+        touchHostText = acceptedState
+        touchHostContext = current
         refresh()
     }
 
@@ -862,7 +928,6 @@ final class KeyboardViewController: UIInputViewController {
     /// would do the opposite: it would accept the raw Bopomofo reading.
     private func discardMarkedText() {
         cancelScheduledMarkedReadingUpdate()
-        markedTouchReading = ""
         guard hasMarkedText else { return }
         mutateDocument {
             textDocumentProxy.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
@@ -887,6 +952,7 @@ final class KeyboardViewController: UIInputViewController {
 
 extension KeyboardViewController: KeyboardViewDelegate {
     func keyboardView(_ view: KeyboardView, didPress key: String) {
+        guard synchronizeTouchSmartHost(acceptsFreshKey: true) else { return }
         statusOverride = nil
         if key == "HIDE_KEYBOARD" {
             if let engine {
@@ -895,6 +961,7 @@ extension KeyboardViewController: KeyboardViewDelegate {
                 guard handoff.succeeded else { return }
             }
             keyboardView?.cancelBackspaceRepeat()
+            numericView?.cancelPresses()
             // Give a pending marked-text replacement a main-loop turn before
             // requesting dismissal of the remote input view.
             DispatchQueue.main.async { [weak self] in self?.dismissKeyboard() }
@@ -920,21 +987,30 @@ extension KeyboardViewController: KeyboardViewDelegate {
         guard fieldPolicy.isKeyEnabled(
             key, mode: engine.inputMode, shifted: engine.isShifted
         ) else { return }
+        if key == "SYMBOL", numericKeypad.enabled, engine.inputMode == .number {
+            let toggle = numericKeypad.cycle(shifted: engine.isShifted)
+            if toggle { apply(engine.handleSoftKey("SHIFT")) }
+            else { refresh() }
+            return
+        }
         apply(engine.handleSoftKey(key))
     }
 
     func keyboardView(_ view: KeyboardView, didSelectCandidateAt index: Int) {
+        guard synchronizeTouchSmartHost(acceptsFreshKey: false) else { return }
         statusOverride = nil
         guard let engine else { return }
         apply(engine.selectDisplayedCandidate(index))
     }
 
     func keyboardView(_ view: KeyboardView, didSelectSmartCellAt index: Int) {
+        guard synchronizeTouchSmartHost(acceptsFreshKey: false) else { return }
         guard let engine, engine.selectTouchSmartCell(index) else { return }
         refresh()
     }
 
     func keyboardView(_ view: KeyboardView, didChangePageBy delta: Int) {
+        guard synchronizeTouchSmartHost(acceptsFreshKey: false) else { return }
         statusOverride = nil
         guard let engine else { return }
         engine.changePage(by: delta)
@@ -943,6 +1019,12 @@ extension KeyboardViewController: KeyboardViewDelegate {
 }
 
 extension KeyboardViewController: SettingsPanelDelegate {
+    func settingsPanel(_ panel: SettingsPanel, didChangeNumericKeypad enabled: Bool, computer: Bool) {
+        numericSettings.setEnabled(enabled)
+        numericSettings.setComputer(computer)
+        refresh()
+    }
+
     func settingsPanel(_ panel: SettingsPanel, didChangeKeycapArea area: KeyboardKeycapArea) {
         profileSettings.setKeycapArea(area)
         refreshLayoutOptions()
@@ -985,7 +1067,6 @@ extension KeyboardViewController: SettingsPanelDelegate {
             try engine.resetLearning()
             discardMarkedText()
             engine.reset()
-            touchHostText.reset()
             refresh()
             return true
         } catch {
@@ -1029,15 +1110,23 @@ extension KeyboardViewController: SettingsPanelDelegate {
 
     private func updateActiveSimplifiedOutput(_ enabled: Bool) {
         guard simplifiedOutputEnabled != enabled else { return }
-        if let engine, engine.hasComposition {
-            apply(engine.finishCompositionForInputHandoff())
-        }
         simplifiedOutputEnabled = enabled
+    }
+
+    func settingsPanel(_ panel: SettingsPanel, didChangeSpaceSelection enabled: Bool) {
+        spaceSettings.setEnabled(enabled)
+        engine?.applyPreferencesWhenReady(currentPreferences)
+    }
+    func settingsPanel(_ panel: SettingsPanel, didChangeUseBigrams enabled: Bool) {
+        var next = typingSettings.options
+        next.useBigrams = enabled
+        typingSettings.setOptions(next)
+        engine?.applyPreferencesWhenReady(currentPreferences)
     }
 
     func settingsPanel(_ panel: SettingsPanel, didChangeToneOmission enabled: Bool) {
         toneOmissionSettings.setEnabled(enabled)
-        pendingToneOmission = enabled
+        engine?.applyPreferencesWhenReady(currentPreferences)
         refresh()
     }
 

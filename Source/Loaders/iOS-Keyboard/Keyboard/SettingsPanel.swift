@@ -9,6 +9,8 @@ protocol SettingsPanelDelegate: AnyObject {
         _ panel: SettingsPanel, didChangeCompositionMode mode: BopomofoCompositionMode
     )
     func settingsPanel(_ panel: SettingsPanel, didChangeSimplifiedOutput enabled: Bool)
+    func settingsPanel(_ panel: SettingsPanel, didChangeSpaceSelection enabled: Bool)
+    func settingsPanel(_ panel: SettingsPanel, didChangeUseBigrams enabled: Bool)
     func settingsPanel(_ panel: SettingsPanel, didChangeToneOmission enabled: Bool)
     func settingsPanel(_ panel: SettingsPanel, didChangeInputClicksEnabled enabled: Bool)
     func settingsPanel(_ panel: SettingsPanel, didChangeCandidateColor color: CandidateColor)
@@ -17,6 +19,7 @@ protocol SettingsPanelDelegate: AnyObject {
     func settingsPanel(_ panel: SettingsPanel, didChangeKeycapArea area: KeyboardKeycapArea)
     func settingsPanel(_ panel: SettingsPanel, didChangeFontSize size: KeyboardKeyFontSize)
     func settingsPanel(_ panel: SettingsPanel, didChangeDeleteShiftPosition position: KeyboardDeleteShiftPosition)
+    func settingsPanel(_ panel: SettingsPanel, didChangeNumericKeypad enabled: Bool, computer: Bool)
     func settingsPanelResetLearning(_ panel: SettingsPanel) -> Bool
     func settingsPanelDidRequestKeyboardHeight(_ panel: SettingsPanel)
     func settingsPanelDidClose(_ panel: SettingsPanel)
@@ -26,6 +29,8 @@ protocol SettingsPanelDelegate: AnyObject {
 final class SettingsPanel: UIView {
     weak var delegate: SettingsPanelDelegate?
 
+    private let numericKeypadControl = UISwitch()
+    private let computerNumericKeypadControl = UISwitch()
     private var inputClicksEnabled: Bool
     private var candidateColor: CandidateColor
     private var compositionMode: BopomofoCompositionMode
@@ -46,6 +51,7 @@ final class SettingsPanel: UIView {
         items: ChineseInputMethod.allCases.map(\.displayName)
     )
     private let resetLearningButton = UIButton(configuration: .tinted())
+    private var tableOptionViews: [KeyboardTableOptionsView] = []
     private var resetConfirmation = false
     private var helpOverlay: UIView?
     private weak var helpSource: UIButton?
@@ -60,7 +66,8 @@ final class SettingsPanel: UIView {
         layoutProfile: KeyboardLayoutProfile = .standard,
         keycapArea: KeyboardKeycapArea = .small,
         fontSize: KeyboardKeyFontSize = .normal,
-        deleteShiftPosition: KeyboardDeleteShiftPosition = .aboveEnter
+        deleteShiftPosition: KeyboardDeleteShiftPosition = .aboveEnter,
+        numericKeypadEnabled: Bool = false, computerNumericKeypad: Bool = false
     ) {
         self.inputClicksEnabled = inputClicksEnabled
         self.candidateColor = candidateColor
@@ -74,6 +81,8 @@ final class SettingsPanel: UIView {
         self.keycapArea = keycapArea
         self.fontSize = fontSize
         self.deleteShiftPosition = deleteShiftPosition
+        numericKeypadControl.isOn = numericKeypadEnabled
+        computerNumericKeypadControl.isOn = computerNumericKeypad
         super.init(frame: .zero)
         backgroundColor = Palette.surface
         buildInterface()
@@ -85,7 +94,7 @@ final class SettingsPanel: UIView {
 
     private func buildInterface() {
         let title = UILabel()
-        title.text = "輸入法設定"
+        title.text = "虛擬鍵盤調整設定"
         title.font = .systemFont(ofSize: 16, weight: .semibold)
         title.textColor = Palette.primaryText
 
@@ -109,13 +118,22 @@ final class SettingsPanel: UIView {
         resize.setTitle("調整鍵盤高度", for: .normal)
         resize.addTarget(self, action: #selector(keyboardHeightTapped), for: .touchUpInside)
         resize.accessibilityIdentifier = "keyboard-settings.keyboard-height"
+        let phonetic = KeyboardSettingsGroup(title: "注音與選字", identifier: "keyboard-settings.group.phonetic")
+        for row in [toneOmissionRow(), spaceSelectionRow(), bigramRow(), keyboardLayoutRow(), resetLearningRow(), statusLabel] {
+            phonetic.content.addArrangedSubview(row)
+        }
+        let tables = KeyboardSettingsGroup(title: "倉頡與簡易", identifier: "keyboard-settings.group.tables")
+        for method in [ChineseInputMethod.cangjie, .simplex] {
+            let view = tableOptionsView(for: method)
+            tableOptionViews.append(view)
+            tables.content.addArrangedSubview(view)
+        }
+        let appearance = KeyboardSettingsGroup(title: "外觀與操作", identifier: "keyboard-settings.group.appearance")
+        for row in [candidateColorRow(), resize, layoutProfileRow(), keycapAreaRow(), fontSizeRow(), deleteShiftRow(), numericKeypadRows(), feedbackRow()] {
+            appearance.content.addArrangedSubview(row)
+        }
         let root = UIStackView(arrangedSubviews: [
-            compositionModeRow(), simplifiedOutputRow(), toneOmissionRow(), spaceSelectionRow(),
-            resetLearningButton, statusLabel,
-            keyboardLayoutRow(),
-            tableOptionsButton(for: .cangjie), tableOptionsButton(for: .simplex),
-            candidateColorRow(), resize, layoutProfileRow(), keycapAreaRow(), fontSizeRow(), deleteShiftRow(),
-            feedbackRow()
+            compositionModeRow(), simplifiedOutputRow(), phonetic, tables, appearance
         ])
         resetLearningButton.setTitle("重設好打注音學習紀錄", for: .normal)
         resetLearningButton.addTarget(self, action: #selector(resetLearningTapped), for: .touchUpInside)
@@ -147,17 +165,53 @@ final class SettingsPanel: UIView {
         delegate?.settingsPanelDidRequestKeyboardHeight(self)
     }
 
+    private func resetLearningRow() -> UIView {
+        resetLearningButton.accessibilityIdentifier = "keyboard-settings.reset-learning"
+        let help = helpButton(title: "重設好打注音學習紀錄",
+            message: "僅清除此鍵盤的好打注音學習紀錄，自訂詞保留。App 內實體鍵盤編輯器的學習紀錄維持原狀。按鈕需按兩次確認。",
+            identifier: "reset-learning")
+        let row = UIStackView(arrangedSubviews: [resetLearningButton, help])
+        row.alignment = .center
+        row.spacing = 8
+        return row
+    }
+
     @objc private func resetLearningTapped() {
         if !resetConfirmation {
             resetConfirmation = true
-            resetLearningButton.setTitle("再按一次確認重設", for: .normal)
+            resetLearningButton.setTitle("再按一次重設此鍵盤", for: .normal)
             return
         }
         resetConfirmation = false
         resetLearningButton.setTitle("重設好打注音學習紀錄", for: .normal)
         statusLabel.isHidden = false
         statusLabel.text = delegate?.settingsPanelResetLearning(self) == true
-            ? "學習紀錄已重設，自訂詞保留。" : "無法重設學習紀錄。"
+            ? "此鍵盤學習紀錄已重設，自訂詞保留。" : "無法重設此鍵盤學習紀錄。"
+    }
+
+    private func numericKeypadRows() -> UIView {
+        numericKeypadControl.accessibilityIdentifier = "keyboard.numeric-keypad-enabled"
+        computerNumericKeypadControl.accessibilityIdentifier = "keyboard.computer-numeric-keypad"
+        computerNumericKeypadControl.isEnabled = numericKeypadControl.isOn
+        for control in [numericKeypadControl, computerNumericKeypadControl] {
+            control.addTarget(self, action: #selector(numericKeypadChanged), for: .valueChanged)
+        }
+        let heading = UILabel()
+        heading.text = "數字九宮格"
+        let rows = UIStackView(arrangedSubviews: [
+            heading,
+            layoutOptionRow(title: "數字模式使用九宮格", control: numericKeypadControl),
+            layoutOptionRow(title: "使用電腦數字鍵盤", control: computerNumericKeypadControl)
+        ])
+        rows.axis = .vertical
+        rows.spacing = 8
+        return rows
+    }
+
+    @objc private func numericKeypadChanged() {
+        computerNumericKeypadControl.isEnabled = numericKeypadControl.isOn
+        delegate?.settingsPanel(self, didChangeNumericKeypad: numericKeypadControl.isOn,
+                               computer: computerNumericKeypadControl.isOn)
     }
 
     private func layoutProfileRow() -> UIView {
@@ -189,9 +243,12 @@ final class SettingsPanel: UIView {
         let control = UISegmentedControl(items: KeyboardKeyFontSize.allCases.map(\.displayName))
         control.selectedSegmentIndex = KeyboardKeyFontSize.allCases.firstIndex(of: fontSize) ?? 0
         control.accessibilityIdentifier = "keyboard.key-font-size"
-        control.accessibilityLabel = "字體"
+        control.accessibilityLabel = "字體大小"
         control.addTarget(self, action: #selector(fontSizeChanged(_:)), for: .valueChanged)
-        return layoutOptionRow(title: "字體", control: control)
+        let help = helpButton(title: "字體大小",
+            message: "「標準」保留英文鍵位提示；選擇「中」、「大」或「特大」會隱藏提示，放大主要字。",
+            identifier: "key-font-size")
+        return layoutOptionRow(title: "字體大小", control: control, help: help)
     }
 
     @objc private func fontSizeChanged(_ sender: UISegmentedControl) {
@@ -209,12 +266,13 @@ final class SettingsPanel: UIView {
         return layoutOptionRow(title: "刪除鍵位置", control: control)
     }
 
-    private func layoutOptionRow(title: String, control: UIView) -> UIView {
+    private func layoutOptionRow(title: String, control: UIView, help: UIButton? = nil) -> UIView {
         let label = UILabel()
         label.text = title
         label.font = .systemFont(ofSize: 15)
         label.textColor = Palette.primaryText
-        let stack = UIStackView(arrangedSubviews: [label, control])
+        let heading: UIView = help.map { helpRow(label, help: $0) } ?? label
+        let stack = UIStackView(arrangedSubviews: [heading, control])
         stack.axis = .vertical
         stack.spacing = 6
         return stack
@@ -292,7 +350,7 @@ final class SettingsPanel: UIView {
         toggle.addTarget(self, action: #selector(simplifiedOutputChanged(_:)), for: .valueChanged)
         let help = helpButton(
             title: title,
-            message: "開啟後，接下來送出的文字會轉成簡體，組字和候選仍顯示繁體。這裡的選擇會保存在鍵盤。要套用 App 裡的所有鍵盤設定，可到琦琦 App 的「輸入法設定」，按最上方的「套用到鍵盤」。",
+            message: "開啟後，接下來送出的文字會轉成簡體，組字和候選仍顯示繁體。這裡的選擇會保存在鍵盤。要套用 App 的虛擬鍵盤設定，請到琦琦 App 首頁 →「虛擬鍵盤調整設定」，按最上方的「套用到鍵盤」。實體鍵盤設定及上下緣高度維持原狀。",
             identifier: "simplified-chinese-output"
         )
         return helpRow(label, control: toggle, help: help)
@@ -302,57 +360,52 @@ final class SettingsPanel: UIView {
         delegate?.settingsPanel(self, didChangeSimplifiedOutput: sender.isOn)
     }
 
-    private func tableOptionsButton(for method: ChineseInputMethod) -> UIButton {
-        let button = UIButton(configuration: .tinted())
-        button.setTitle(method.displayName + (method == .cangjie ? "設定（虛擬鍵盤）" : "設定"), for: .normal)
-        button.accessibilityIdentifier = "table-options." + method.rawValue
-        button.showsMenuAsPrimaryAction = true
-        refreshTableOptions(button, for: method)
-        return button
-    }
-
-    private func refreshTableOptions(_ button: UIButton, for method: ChineseInputMethod) {
-        let options = methodSettings.options(for: method, virtualKeyboard: true)
-        var children: [UIMenuElement] = options.switches(for: method).map { item in
-            UIAction(title: item.title, attributes: item.key == "prefix" && !options.composeWhileTyping ? .disabled : [], state: item.enabled ? .on : .off) { [weak self, weak button] _ in
-                guard let self, let button else { return }
-                var next = self.methodSettings.options(for: method, virtualKeyboard: true)
-                next.toggle(item.key)
-                self.methodSettings.setOptions(next, for: method, virtualKeyboard: true)
+    private func tableOptionsView(for method: ChineseInputMethod) -> KeyboardTableOptionsView {
+        KeyboardTableOptionsView(method: method, identifierPrefix: "keyboard-settings.table",
+            virtualKeyboard: true, foreground: Palette.primaryText,
+            read: { [weak self] in
+                self?.methodSettings.options(for: method, virtualKeyboard: true) ?? TableInputOptions(method: method)
+            }, write: { [weak self] options in
+                guard let self else { return }
+                self.methodSettings.setOptions(options, for: method, virtualKeyboard: true)
                 self.delegate?.settingsPanelDidChangeTableOptions(self)
-                self.refreshTableOptions(button, for: method)
-            }
-        }
-        if method == .cangjie {
-            children.append(UIMenu(title: "標點", children: ["原字表", "中英混合", "半形"].enumerated().map { index, title in
-                UIAction(title: title, state: options.punctuation == index ? .on : .off) { [weak self, weak button] _ in
-                    guard let self, let button else { return }
-                    var next = self.methodSettings.options(for: method, virtualKeyboard: true)
-                    next.punctuation = index
-                    self.methodSettings.setOptions(next, for: method, virtualKeyboard: true)
-                    self.delegate?.settingsPanelDidChangeTableOptions(self)
-                    self.refreshTableOptions(button, for: method)
-                }
-            }))
-        }
-        button.menu = UIMenu(title: method.displayName + "設定", children: children)
+                self.tableOptionViews.forEach { $0.refresh() }
+            }, showHelp: { [weak self] title, message, source in
+                self?.showHelp(title: title, message: message, source: source)
+            })
     }
 
     private func spaceSelectionRow() -> UIView {
         let title = "好打注音使用空白鍵選字"
-        let enabled = SmartMandarinSpaceSettings().enabled
-        let label = UILabel()
-        label.text = "\(title)：\(enabled ? "開啟" : "關閉")"
-        label.font = .preferredFont(forTextStyle: .subheadline)
-        label.adjustsFontForContentSizeCategory = true
+        let label = UILabel(); label.text = title; label.font = .preferredFont(forTextStyle: .subheadline)
         label.textColor = Palette.primaryText
-        label.accessibilityIdentifier = "space-selects-candidates"
-        let help = helpButton(
-            title: title,
-            message: "開啟後，空白鍵可完成讀音、開啟候選及翻頁。此設定與實體鍵盤共用，請至琦琦 App 的「輸入法設定」調整。",
-            identifier: "space-selects-candidates"
-        )
-        return helpRow(label, help: help)
+        let toggle = UISwitch()
+        toggle.isOn = SmartMandarinSpaceSettings().enabled
+        toggle.accessibilityIdentifier = "space-selects-candidates"
+        toggle.accessibilityLabel = title
+        toggle.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            self.delegate?.settingsPanel(self, didChangeSpaceSelection: toggle.isOn)
+        }, for: .valueChanged)
+        return helpRow(label, control: toggle, help: helpButton(title: title,
+            message: "預設關閉。省略聲調時，空白只將末音節指定為一聲，前面的聲調維持原樣；末音節已有聲調或已選字後，空白插入真正空格。開啟後可用空白完成讀音、開候選及翻頁。選擇保存在鍵盤，不需完整取用。",
+            identifier: "space-selects-candidates"))
+    }
+    private func bigramRow() -> UIView {
+        let title = "使用上下文選字"
+        let label = UILabel(); label.text = title; label.font = .preferredFont(forTextStyle: .subheadline)
+        label.textColor = Palette.primaryText
+        let shared = UserDefaults(suiteName: KeyboardPreferenceStore.appGroupIdentifier)
+        let toggle = UISwitch()
+        toggle.isOn = KeyboardTypingSettings(sharedDefaults: shared).options.useBigrams
+        toggle.accessibilityIdentifier = "keyboard-settings.use-bigrams"
+        toggle.accessibilityLabel = title
+        toggle.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            self.delegate?.settingsPanel(self, didChangeUseBigrams: toggle.isOn)
+        }, for: .valueChanged)
+        return helpRow(label, control: toggle, help: helpButton(title: title,
+            message: "使用前後文協助好打注音選詞，預設開啟。完成目前組字後生效。", identifier: "use-bigrams"))
     }
 
     private func toneOmissionRow() -> UIView {
@@ -370,7 +423,7 @@ final class SettingsPanel: UIView {
         control.addTarget(self, action: #selector(toneOmissionChanged(_:)), for: .valueChanged)
         let help = helpButton(
             title: title,
-            message: "標準注音、許氏、漢語拼音、倚天與倚天 26 鍵都可連續輸入讀音，也可照常輸入聲調。",
+            message: "標準注音、許氏、漢語拼音、倚天與倚天 26 鍵都可連續輸入讀音，也可照常輸入聲調。好打注音的文字與讀音先留在鍵盤內，不論是否省略聲調，Enter 都先確認組字，空組字時才執行 App 動作。操作網站建議或系統底部地球鍵前，請先按 Enter 確認，或按「▼」確認並收起。",
             identifier: "omit-tones"
         )
         return helpRow(label, control: control, help: help)
@@ -461,7 +514,7 @@ final class SettingsPanel: UIView {
 
     private func helpButton(title: String, message: String, identifier: String) -> UIButton {
         let button = UIButton(type: .system)
-        button.setImage(UIImage(systemName: "info.circle"), for: .normal)
+        button.setImage(UIImage(systemName: "info.circle", withConfiguration: UIImage.SymbolConfiguration(pointSize: 20)), for: .normal)
         button.tintColor = Palette.primaryText
         button.accessibilityLabel = "\(title)說明"
         button.accessibilityIdentifier = "keyboard-settings.help." + identifier

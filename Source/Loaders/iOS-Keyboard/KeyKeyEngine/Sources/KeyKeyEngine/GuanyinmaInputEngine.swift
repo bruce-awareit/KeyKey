@@ -40,6 +40,7 @@ public final class GuanyinmaInputEngine: InputEngine {
         let phoneticSuggestions: Bool?
         let phoneticSpaceFirstTone: Bool?
         let phoneticGrid: [String]?
+        let localReadings: [String]?
         let phoneticGridCandidateTarget: Int?
         let candidates: [String]
         let displayedCandidates: [String]
@@ -66,8 +67,10 @@ public final class GuanyinmaInputEngine: InputEngine {
     private var options: TableInputOptions
     public private(set) var lastError: Error?
     public private(set) var keyboardLayout: BopomofoKeyboardLayout
+    public private(set) var typingOptions: KeyboardTypingOptions
     private var toneOmissionEnabled: Bool
     private var touchPhoneticGridEnabled = false
+    private var readingLabels: [String: String] = [:]
     public var omitsTones: Bool {
         get { toneOmissionEnabled }
         set {
@@ -106,7 +109,7 @@ public final class GuanyinmaInputEngine: InputEngine {
     public init(modelURL: URL, userDatabaseURL: URL, method: ChineseInputMethod = .smart,
                 hardwareSmartEditing: Bool = false, keyboardLayout: BopomofoKeyboardLayout = .standard,
                 tableOptions: TableInputOptions = TableInputOptions(method: .cangjie),
-                spaceSelectsCandidates: Bool = false, omitsTones: Bool = false, associatedPhrases: AssociatedPhraseSource? = nil,
+                spaceSelectsCandidates: Bool = false, omitsTones: Bool = false, typingOptions: KeyboardTypingOptions = KeyboardTypingOptions(), associatedPhrases: AssociatedPhraseSource? = nil,
                 primeSmartMandarin: Bool = false,
                 candidateFilter: @escaping (String) -> Bool = { _ in true }) throws {
         self.modelURL = modelURL
@@ -115,17 +118,19 @@ public final class GuanyinmaInputEngine: InputEngine {
         self.options = tableOptions
         self.spaceSelectsCandidates = spaceSelectsCandidates
         self.toneOmissionEnabled = omitsTones
+        self.typingOptions = typingOptions
         self.associatedSource = try Self.associatedPhraseSource(associatedPhrases, modelURL: modelURL)
         glyphContext = GuanyinmaGlyphContext(candidateFilter)
         try FileManager.default.createDirectory(at: userDatabaseURL.deletingLastPathComponent(),
                                                 withIntermediateDirectories: true)
-        let smart: [String: Any] = Self.smartConfiguration(hardware: hardwareSmartEditing, space: spaceSelectsCandidates)
+        let smart: [String: Any] = Self.smartConfiguration(hardware: hardwareSmartEditing, space: spaceSelectsCandidates, omitsTones: omitsTones, options: typingOptions)
         let configuration: [String: Any] = [
             "method": method.rawValue, "profile": hardwareSmartEditing ? "desktop" : "touch",
             "layout": Self.layoutName(keyboardLayout), "user_database": userDatabaseURL.path,
             "prime_smart_mandarin": primeSmartMandarin,
             "traditional_selection_keys": "123456789", "table_selection_keys": "123456789",
             "smart": smart,
+            "behaviors": ["ignore_caps_lock_in_chinese": typingOptions.ignoreCapsLockInChinese, "literal_keypad": false],
             "learning": ["user_phrases": true, "candidate_overrides": true, "bigrams": true, "table_learning": true],
             "cangjie": Self.tableConfiguration(method == .cangjie ? tableOptions : TableInputOptions(method: .cangjie)),
             "simplex": Self.tableConfiguration(method == .simplex ? tableOptions : TableInputOptions(method: .simplex))
@@ -179,23 +184,46 @@ public final class GuanyinmaInputEngine: InputEngine {
         case .eten26: return "eten26"
         }
     }
-    private static func smartConfiguration(hardware: Bool, space: Bool, phoneticGrid: Bool = false) -> [String: Any] {
-        ["max_completed_syllables": phoneticGrid ? 12 : 10, "shift_at_limit": !hardware,
-         "selection_returns_to_end": !hardware, "candidate_cursor_at_end": false,
-         "space_opens_candidates": space, "candidate_selection_keys": "123456789"]
+    static func smartConfiguration(hardware: Bool, space: Bool, phoneticGrid: Bool = false,
+                                   omitsTones: Bool = false,
+                                   options: KeyboardTypingOptions = KeyboardTypingOptions()) -> [String: Any] {
+        ["max_completed_syllables": phoneticGrid ? 12 : hardware ? min(20, max(10, options.maximumCompletedSyllables)) : 10,
+         "shift_at_limit": !hardware,
+         "selection_returns_to_end": hardware ? options.selectionReturnsToEnd : true,
+         "candidate_cursor_at_end": hardware && options.candidateCursorAtEnd,
+         "space_opens_candidates": space, "candidate_selection_keys": hardware ? options.candidateSelectionKeys : "123456789",
+         "omit_tone": hardware && omitsTones,
+         "use_bigrams": options.useBigrams,
+         "clear_composing_with_escape": hardware && options.clearComposingWithEscape,
+         "shift_always_uppercase": hardware && options.shiftAlwaysUppercase]
     }
     private var smartConfiguration: [String: Any] {
         Self.smartConfiguration(hardware: hardwareSmartEditing, space: spaceSelectsCandidates,
-                                phoneticGrid: touchPhoneticGridEnabled)
+                                phoneticGrid: touchPhoneticGridEnabled,
+                                omitsTones: toneOmissionEnabled, options: typingOptions)
+    }
+    public func setTypingOptions(_ value: KeyboardTypingOptions) {
+        guard !hasComposition, value != typingOptions else { return }
+        let previous = typingOptions
+        typingOptions = value
+        do {
+            _ = try apply(["type": "set_smart_options", "options": smartConfiguration])
+            _ = try apply(["type": "set_behaviors", "behaviors": [
+                "ignore_caps_lock_in_chinese": value.ignoreCapsLockInChinese, "literal_keypad": false]])
+        } catch { typingOptions = previous; lastError = error }
     }
     private var supportsTouchPhoneticGrid: Bool {
         !hardwareSmartEditing && chineseInputMethod == .smart
     }
     private func updateTouchPhoneticGrid() throws {
         let enabled = toneOmissionEnabled && supportsTouchPhoneticGrid
+        if hardwareSmartEditing {
+            _ = try apply(["type": "set_smart_options", "options": smartConfiguration])
+            return
+        }
         guard enabled != touchPhoneticGridEnabled else { return }
         let options = Self.smartConfiguration(hardware: hardwareSmartEditing, space: spaceSelectsCandidates,
-                                              phoneticGrid: enabled)
+                                              phoneticGrid: enabled, omitsTones: toneOmissionEnabled, options: typingOptions)
         _ = try apply(["type": "set_smart_options", "options": options])
         do {
             _ = try apply(["type": "set_touch_phonetic_grid", "enabled": enabled])
@@ -254,6 +282,15 @@ public final class GuanyinmaInputEngine: InputEngine {
         do { return try apply(operation) }
         catch { lastError = error; return .update }
     }
+    private func operateAfterLocalHandoff(_ operation: [String: Any]) -> KeyboardInput.Result {
+        guard isTouchSmartComposition, hasComposition else { return operate(operation) }
+        let finished = finishCompositionForInputHandoff()
+        guard lastError == nil else { return finished }
+        let next = operate(operation)
+        return KeyboardInput.Result(text: finished.text + next.text,
+            deletesBackward: finished.deletesBackward || next.deletesBackward,
+            sendsReturn: finished.sendsReturn || next.sendsReturn)
+    }
     private func key(_ name: String) -> KeyboardInput.Result { operate(["type": "key", "key": name]) }
     private func clearOverlay() { overlay = .none; overlayCandidates = []; overlayPage = 0; overlayHighlight = 0 }
     private func offeringAssociated(_ result: KeyboardInput.Result) -> KeyboardInput.Result {
@@ -285,6 +322,28 @@ public final class GuanyinmaInputEngine: InputEngine {
     public var touchSmartHostReading: String {
         usesTouchPhoneticGrid && hasPendingPhoneticInput ? snapshot.reading : ""
     }
+    public var localSmartReadings: [String] {
+        guard isTouchSmartComposition else { return [] }
+        if let readings = snapshot.localReadings { return readings }
+        var labels = snapshot.readings.map { query -> String in
+            guard query.utf8.count == 2 else { return "" }
+            if let value = readingLabels[query] { return value }
+            let value = SharedPhrasePublication.reading(for: query) ?? ""
+            if readingLabels.count >= 256 { readingLabels.removeAll() }
+            readingLabels[query] = value
+            return value
+        }
+        // Pending continuous input stays verbatim; only Rust chooses its syllables.
+        if !snapshot.reading.isEmpty { labels.append(snapshot.reading) }
+        return labels
+    }
+    /// Keyboard-only reading after the last Chinese preview cell. Rust owns
+    /// the syllable boundaries; this must never be mirrored into the host.
+    public var pendingSmartReading: String {
+        guard isTouchSmartComposition else { return "" }
+        guard usesTouchPhoneticGrid else { return readingText }
+        return localSmartReadings.dropFirst(touchSmartCells.count).joined()
+    }
     public var touchSmartEditableCount: Int {
         if usesTouchPhoneticGrid {
             return snapshot.readings.count + (snapshot.phoneticGrid?.count ?? 0)
@@ -293,7 +352,7 @@ public final class GuanyinmaInputEngine: InputEngine {
     }
     public var touchSmartCells: [String] {
         guard isTouchSmartComposition else { return [] }
-        var cells = snapshot.segments.flatMap { segment -> [String] in
+        let cells = snapshot.segments.flatMap { segment -> [String] in
             let chars = Array(segment.text)
             guard segment.span > 0 else { return [] }
             return (0..<segment.span).map { offset in
@@ -302,9 +361,6 @@ public final class GuanyinmaInputEngine: InputEngine {
         }
         if usesTouchPhoneticGrid && hasPendingPhoneticInput {
             return cells + (snapshot.phoneticGrid ?? [])
-        }
-        for symbol in snapshot.reading.map(String.init) {
-            if cells.count < 11 { cells.append(symbol) } else { cells[10] += symbol }
         }
         return cells
     }
@@ -339,7 +395,7 @@ public final class GuanyinmaInputEngine: InputEngine {
     @discardableResult public func setChineseInputMethod(_ method: ChineseInputMethod) -> KeyboardInput.Result {
         guard method != chineseInputMethod else { return .update }
         clearOverlay()
-        let result = operate(["type": "set_method", "method": method.rawValue])
+        let result = operateAfterLocalHandoff(["type": "set_method", "method": method.rawValue])
         options = TableInputOptions(method: method)
         if lastError == nil {
             do { try updateTouchPhoneticGrid() }
@@ -350,7 +406,7 @@ public final class GuanyinmaInputEngine: InputEngine {
     @discardableResult public func setKeyboardLayout(_ layout: BopomofoKeyboardLayout) -> KeyboardInput.Result {
         guard layout != keyboardLayout else { return .update }
         clearOverlay()
-        let result = operate(["type": "set_layout", "layout": Self.layoutName(layout)])
+        let result = operateAfterLocalHandoff(["type": "set_layout", "layout": Self.layoutName(layout)])
         if lastError == nil {
             keyboardLayout = layout
             do { try updateTouchPhoneticGrid() }
@@ -403,13 +459,22 @@ public final class GuanyinmaInputEngine: InputEngine {
         return operate(["type": "set_cursor", "index": snapshot.readings.count])
     }
     private func setMode(_ value: KeyboardInput.InputMode) -> KeyboardInput.Result {
-        clearOverlay(); mode = value
-        return operate(["type": "set_english", "enabled": value != .bopomofo])
+        let result = operateAfterLocalHandoff(["type": "set_english", "enabled": value != .bopomofo])
+        if lastError == nil { clearOverlay(); mode = value }
+        return result
     }
     private func endTemporaryEnglish() {
         temporaryEnglish = false; shifted = false
         _ = setMode(allowedModes.contains(.bopomofo) ? .bopomofo : KeyboardInput.InputMode.allCases.first(where: allowedModes.contains)!)
     }
+    /// Enter the touch number plane through the existing composition handoff.
+    @discardableResult public func showTouchNumbers() -> KeyboardInput.Result {
+        guard allowedModes.contains(.number) else { return .update }
+        let result = setMode(.number)
+        if lastError == nil { shifted = false; temporaryEnglish = false }
+        return result
+    }
+
     @discardableResult public func handleSoftKey(_ value: String) -> KeyboardInput.Result {
         let restore = temporaryEnglish && value != "SHIFT" && value != "MODE"
         let result: KeyboardInput.Result
@@ -432,7 +497,10 @@ public final class GuanyinmaInputEngine: InputEngine {
         case "SPACE": result = space()
         case "ENTER": result = enter()
         case "ESCAPE": result = escape()
-        case "SYMBOL": result = showOverlay(KeyboardInput.symbols)
+        case "SYMBOL":
+            result = showOverlay(mode == .number && !hardwareSmartEditing
+                ? KeyboardLayout.numberSymbolCandidates : KeyboardInput.symbols)
+        case "...": result = mode == .number ? direct(value) : .update
         case "EMOJI": result = showOverlay(KeyboardInput.emojis)
         default:
             if value.count == 1 { result = character(value, touch: true) } else { result = .update }
@@ -443,7 +511,7 @@ public final class GuanyinmaInputEngine: InputEngine {
     private func character(_ raw: String, touch: Bool) -> KeyboardInput.Result {
         clearOverlay()
         if mode != .bopomofo { return direct(touch && shifted ? raw.uppercased() : raw) }
-        if touch, raw == "，" || raw == "。" { return direct(raw) }
+        if touch, raw == "，" || raw == "。" || isTouchLiteralPunctuation(raw) { return direct(raw) }
         if !touch, let character = raw.first, character.isASCII && character.isUppercase { return direct(raw) }
         guard raw.unicodeScalars.count == 1 else { return direct(raw) }
         let useContinuousPhonetics = touch && usesTouchPhoneticGrid
@@ -451,7 +519,16 @@ public final class GuanyinmaInputEngine: InputEngine {
         let type = useContinuousPhonetics ? "touch_phonetic" : "character"
         return offeringAssociated(operate(["type": type, "text": raw.lowercased()]))
     }
+    private func isTouchLiteralPunctuation(_ key: String) -> Bool {
+        if chineseInputMethod.isTable { return "@-;,./".contains(key) }
+        return KeyboardLayout.numberSymbolCandidates.contains(key)
+            && key.first.map(keyboardLayout.isReadingKey) == false
+    }
+
     @discardableResult public func handleHardwareCharacter(_ key: Character) -> KeyboardInput.Result {
+        handleHardwareCharacter(key, modifiers: [])
+    }
+    @discardableResult public func handleHardwareCharacter(_ key: Character, modifiers: HardwareKeyboardModifiers) -> KeyboardInput.Result {
         if temporaryEnglish { endTemporaryEnglish() }
         if overlay == .symbols, let number = key.wholeNumberValue, (1...9).contains(number) {
             return selectDisplayedCandidate(number - 1)
@@ -459,7 +536,12 @@ public final class GuanyinmaInputEngine: InputEngine {
         if chineseInputMethod.isTable, !displayedCandidates.isEmpty, key == "<" || key == ">" {
             changePage(by: key == "<" ? -1 : 1); return .update
         }
-        return character(String(key), touch: false)
+        clearOverlay()
+        if mode != .bopomofo { return direct(String(key)) }
+        return offeringAssociated(operate(["type": "character", "text": String(key), "modifiers": [
+            "shift": modifiers.contains(.shift), "caps_lock": modifiers.contains(.capsLock),
+            "control": modifiers.contains(.control), "alt": modifiers.contains(.option),
+            "command": modifiers.contains(.command)]]))
     }
     @discardableResult public func toggleHardwareLanguage() -> KeyboardInput.Result {
         temporaryEnglish = false; shifted = false
@@ -494,20 +576,26 @@ public final class GuanyinmaInputEngine: InputEngine {
         if !snapshot.reading.isEmpty { return key("space") }
         if !snapshot.candidates.isEmpty { changePage(by: 1); return .update }
         guard !snapshot.readings.isEmpty else { return .update }
-        let index = hardwareSmartEditing ? min(snapshot.readingCursor, snapshot.readings.count - 1) : snapshot.readings.count - 1
+        let target = snapshot.readingCursor - (typingOptions.candidateCursorAtEnd ? 1 : 0)
+        let index = hardwareSmartEditing ? max(0, min(target, snapshot.readings.count - 1)) : snapshot.readings.count - 1
         return operate(["type": "open_candidates", "index": index])
     }
     @discardableResult public func enter() -> KeyboardInput.Result {
         if overlay == .associated { clearOverlay(); return .returnKey }
         if overlay != .none { return selectHighlightedCandidate() }
+        if isTouchSmartComposition, hasComposition {
+            var result = key("return")
+            if lastError == nil, hasComposition, !hasPendingPhoneticInput, snapshot.reading.isEmpty {
+                let finished = finishCompositionForInputHandoff()
+                result = KeyboardInput.Result(text: result.text + finished.text,
+                    deletesBackward: result.deletesBackward || finished.deletesBackward, sendsReturn: false)
+            }
+            return KeyboardInput.Result(text: result.text, deletesBackward: result.deletesBackward, sendsReturn: false)
+        }
         if hasPendingPhoneticInput {
             let result = key("return")
             return KeyboardInput.Result(text: result.text, deletesBackward: result.deletesBackward,
                                         sendsReturn: lastError == nil && !hasPendingPhoneticInput)
-        }
-        if isTouchSmartComposition, hasComposition {
-            let result = finishCompositionForInputHandoff()
-            return KeyboardInput.Result(text: result.text, deletesBackward: result.deletesBackward, sendsReturn: lastError == nil)
         }
         if !hasComposition && displayedCandidates.isEmpty { return .returnKey }
         return offeringAssociated(key("return"))
@@ -565,6 +653,7 @@ public final class GuanyinmaInputEngine: InputEngine {
         shifted = false
     }
     @discardableResult public func finishCompositionForInputHandoff() -> KeyboardInput.Result {
+        if isTouchSmartComposition { return finishCompositionForKeyboardDismissal() }
         clearOverlay()
         guard hasComposition else { return .update }
         if chineseInputMethod != .smart, !snapshot.candidates.isEmpty {

@@ -65,6 +65,219 @@ struct GuanyinmaIntegrationTests {
         }
     }
 
+    @Test(arguments: ChineseInputMethod.allCases)
+    func touchPunctuationUsesAsciiWithoutTakingReadingKeys(method: ChineseInputMethod) throws {
+        let fixture = try Fixture()
+        let engine = try fixture.engine(method: method)
+        #expect(engine.handleSoftKey("@").text == "@")
+        if !method.isTable {
+            _ = engine.handleSoftKey("/")
+            #expect(engine.readingText == "ㄥ")
+            engine.reset()
+            _ = engine.setKeyboardLayout(.hsu)
+        }
+        for key in ["-", ";", ",", ".", "/"] {
+            #expect(engine.handleSoftKey(key).text == key)
+        }
+        #expect(engine.lastError == nil)
+    }
+
+    @Test func touchSymbolPalettesAndAtSignPreserveHostText() throws {
+        let fixture = try Fixture()
+        let engine = try fixture.engine()
+        type("su3", in: engine)
+        #expect(engine.handleSoftKey("@").text == "你@")
+        #expect(!engine.hasComposition)
+        #expect(engine.handleSoftKey("，").text == "，")
+        #expect(engine.handleSoftKey("。").text == "。")
+
+        for _ in 0..<2 {
+            _ = engine.handleSoftKey("SYMBOL")
+            #expect(engine.pageCount == 10)
+            engine.changePage(by: 2)
+            #expect(engine.selectDisplayedCandidate(8).text == "＠")
+            _ = engine.handleSoftKey("MODE")
+        }
+        #expect(engine.handleSoftKey("...").text == "...")
+        _ = engine.handleSoftKey("SYMBOL")
+        #expect(engine.pageCount == 4)
+        var choices: Set<String> = []
+        for page in 0..<4 {
+            choices.formUnion(engine.displayedCandidates)
+            if page < 3 { engine.changePage(by: 1) }
+        }
+        #expect(choices.count == 32)
+        #expect(choices.isSuperset(of: ["@", "#", "/", "?", "+", "-"]))
+        #expect(choices.allSatisfy { $0.count == 1 && $0.first?.isASCII == true })
+    }
+
+    @Test func profilePreferencesWaitForCompositionAndLatestRequestWins() throws {
+        let f = try Fixture()
+        let engine = try KeyboardInputEngine(modelURL: f.model, userDatabaseURL: f.user,
+                                             hardwareSmartEditing: true)
+        _ = engine.handleHardwareCharacter("s")
+        let oldReading = engine.readingText
+        var next = KeyboardInputPreferences(method: .traditional, layout: .hsu,
+            tableOptions: TableInputOptions(method: .traditional), spaceSelectsCandidates: true,
+            omitsTones: true, typingOptions: KeyboardTypingOptions())
+        engine.applyPreferencesWhenReady(next)
+        #expect(engine.chineseInputMethod == .smart)
+        #expect(engine.readingText == oldReading)
+        next.omitsTones = false // a later App publication supersedes an earlier keyboard choice
+        engine.applyPreferencesWhenReady(next)
+        for key in "u3" { _ = engine.handleHardwareCharacter(key) }
+        let result = engine.enter()
+        #expect(result.text == "你")
+        #expect(engine.chineseInputMethod == .smart) // original host has not accepted its text yet
+        engine.acknowledgeHostEffects()
+        #expect(engine.chineseInputMethod == .traditional)
+        #expect(engine.keyboardLayout == .hsu)
+        #expect(!engine.omitsTones)
+    }
+    @Test func touchNumberEntryPreservesCompositionThroughHostFacade() throws {
+        let fixture = try Fixture(), engine = try fixture.facade()
+        type("su3", in: engine)
+        let expected = engine.completedSmartText
+        #expect(!expected.isEmpty)
+        let result = engine.showTouchNumbers()
+        #expect(engine.inputMode == .number)
+        #expect(result.text == expected)
+        #expect(!result.deletesBackward && !result.sendsReturn)
+        #expect(!engine.hasComposition)
+        engine.acknowledgeHostEffects()
+        #expect(engine.handleSoftKey("0").text == "0")
+        engine.setAllowedInputModes([.english], preferred: .english, selectPreferred: true)
+        _ = engine.showTouchNumbers()
+        #expect(engine.inputMode == .english)
+    }
+
+    @Test func tableKeypadSelectionMapsToDisplayedCandidate() throws {
+        for method in [ChineseInputMethod.cangjie, .simplex] {
+            let f = try Fixture(), engine = try f.engine(method: method, hardware: true)
+            type("a", in: engine, hardware: true)
+            _ = engine.space()
+            let selected = try #require(engine.displayedCandidates.first)
+            let index = try #require(StandardHardwareKeyMapper.keypadCandidateIndex(forHIDUsage: 0x59,
+                enabled: true, method: method, smartKeys: "asdfghjk", modifiers: []))
+            #expect(engine.selectDisplayedCandidate(index).text == selected)
+            #expect(engine.lastError == nil)
+        }
+    }
+
+    @Test func physicalSelectionBindingsReachRust() throws {
+        for keys in KeyboardTypingOptions.selectionKeyChoices {
+            let f = try Fixture()
+            var options = KeyboardTypingOptions()
+            options.candidateSelectionKeys = keys
+            let engine = try GuanyinmaInputEngine(modelURL: f.model, userDatabaseURL: f.user,
+                hardwareSmartEditing: true, typingOptions: options)
+            type("su3", in: engine, hardware: true)
+            _ = engine.openSmartCandidates()
+            let selected = try #require(engine.displayedCandidates.first)
+            _ = engine.handleHardwareCharacter(keys.first!)
+            #expect(engine.displayedCandidates.isEmpty)
+            #expect(engine.composingText == selected)
+            #expect(engine.lastError == nil)
+        }
+    }
+
+    @Test func hardwareProfileOptionsReachNativeModifiersAndCompositionLimit() throws {
+        let f = try Fixture()
+        var options = KeyboardTypingOptions()
+        options.maximumCompletedSyllables = 20
+        options.ignoreCapsLockInChinese = true
+        options.shiftAlwaysUppercase = true
+        options.clearComposingWithEscape = true
+        let engine = try GuanyinmaInputEngine(modelURL: f.model, userDatabaseURL: f.user,
+            hardwareSmartEditing: true, typingOptions: options)
+        _ = engine.handleHardwareCharacter("S", modifiers: [.capsLock])
+        #expect(engine.readingText == "ㄋ")
+        _ = engine.escape()
+        let literal = engine.handleHardwareCharacter("s", modifiers: [.shift, .capsLock])
+        #expect(literal.text == "S")
+        for _ in 0..<11 { for key in "su3" { _ = engine.handleHardwareCharacter(key) } }
+        #expect(engine.smartCompositionReadingCount == 11)
+        _ = engine.escape()
+        #expect(!engine.hasComposition)
+    }
+
+    @Test func inlineChineseMirrorsPreviewAndDoesNotDuplicateConfirmation() throws {
+        for omit in [false, true] {
+            let f = try Fixture(), engine = try f.engine()
+            engine.omitsTones = omit
+            var host = TouchSmartHostTextState()
+            var document = ""
+            func apply(_ result: KeyboardInput.Result) {
+                let edit = engine.hasComposition
+                    ? host.update(to: engine.touchSmartCells.joined(), evictedPrefix: result.text)
+                    : host.finish(with: result.text)
+                let suffix = String(document.suffix(edit.preservedSuffix.count))
+                document = String(document.dropLast(edit.deleteCount + edit.preservedSuffix.count))
+                    + edit.insertion + suffix
+            }
+            if omit {
+                apply(engine.handleSoftKey("f"))
+                #expect(engine.pendingSmartReading == "ㄑ" && document.isEmpty)
+                apply(engine.handleSoftKey("m"))
+                #expect(engine.pendingSmartReading.isEmpty && document == "去")
+                apply(engine.backspace())
+                #expect(engine.pendingSmartReading == "ㄑ" && document.isEmpty)
+                apply(engine.backspace())
+                #expect(engine.pendingSmartReading.isEmpty && document.isEmpty)
+            }
+            for key in omit ? "sucl" : "su3cl3" {
+                apply(engine.handleSoftKey(String(key)))
+                #expect(document == engine.touchSmartCells.joined())
+                #expect(!document.unicodeScalars.contains { (0x3100...0x312f).contains($0.value) })
+            }
+            #expect(document == "你好")
+            apply(engine.backspace())
+            for key in omit ? "l" : "cl3" { apply(engine.handleSoftKey(String(key))) }
+            #expect(document == "你好")
+            let beforeConfirmation = document
+            let enter = engine.enter()
+            apply(enter)
+            #expect(!enter.sendsReturn && document == beforeConfirmation)
+            #expect(engine.enter().sendsReturn)
+            for count in 1...14 {
+                for key in omit ? "su" : "su3" { apply(engine.handleSoftKey(String(key))) }
+                #expect(document == beforeConfirmation + String(repeating: "你", count: count))
+            }
+            apply(engine.backspace())
+            for key in omit ? "u" : "su3" { apply(engine.handleSoftKey(String(key))) }
+            #expect(document == beforeConfirmation + String(repeating: "你", count: 14))
+            apply(engine.enter())
+            #expect(document == beforeConfirmation + String(repeating: "你", count: 14))
+        }
+    }
+
+    @Test func toneOmissionShowsUnmatchedReadingOnlyInTheNextKeyboardCell() throws {
+        let f = try Fixture(), engine = try f.engine()
+        engine.omitsTones = true
+        _ = engine.handleSoftKey("f") // ㄑ has no Chinese preview yet.
+        #expect(engine.pendingSmartReading == "ㄑ")
+        #expect(engine.touchSmartCells.isEmpty)
+        #expect(!engine.selectTouchSmartCell(0))
+        _ = engine.handleSoftKey("m") // ㄩ completes 去 without a tone.
+        #expect(engine.pendingSmartReading.isEmpty)
+        #expect(engine.touchSmartCells == ["去"])
+        _ = engine.backspace()
+        #expect(engine.pendingSmartReading == "ㄑ")
+        #expect(engine.touchSmartCells.isEmpty)
+        _ = engine.backspace()
+        #expect(engine.pendingSmartReading.isEmpty)
+        type("suf", in: engine)
+        #expect(engine.touchSmartCells == ["你"])
+        #expect(engine.pendingSmartReading == "ㄑ")
+        #expect(!engine.selectTouchSmartCell(1))
+        _ = engine.handleSoftKey("m")
+        #expect(engine.touchSmartCells == ["你", "去"])
+        #expect(engine.pendingSmartReading.isEmpty)
+        _ = engine.enter()
+        #expect(engine.pendingSmartReading.isEmpty)
+        #expect(engine.touchSmartCells.isEmpty)
+    }
+
     @Test func realCABIMapsTouchCompositionAndHostEffects() throws {
         let f = try Fixture(), engine = try f.engine()
         type("su3cl3", in: engine)
@@ -74,10 +287,39 @@ struct GuanyinmaIntegrationTests {
         #expect(engine.isTouchSmartComposition)
         let entered = engine.enter()
         #expect(entered.text == "你好")
-        #expect(entered.sendsReturn)
+        #expect(!entered.sendsReturn)
+        #expect(engine.enter().sendsReturn)
         #expect(!engine.hasComposition)
         #expect(engine.finishCompositionForInputHandoff().text.isEmpty)
         #expect(engine.backspace().deletesBackward)
+    }
+
+    @Test func localReadingLabelsTrackEditingAndPrefixShifts() throws {
+        let f = try Fixture(), engine = try f.engine()
+        type("su3cl3", in: engine)
+        #expect(engine.localSmartReadings == ["ㄋㄧˇ", "ㄏㄠˇ"])
+        #expect(!engine.backspace().deletesBackward)
+        #expect(engine.localSmartReadings == ["ㄋㄧˇ"])
+        type("cl3", in: engine)
+        _ = engine.space()
+        #expect(engine.localSmartReadings == ["ㄋㄧˇ", "ㄏㄠˇ", ""])
+        #expect(!engine.backspace().deletesBackward)
+        #expect(engine.localSmartReadings == ["ㄋㄧˇ", "ㄏㄠˇ"])
+        let first = engine.enter()
+        #expect(first.text == "你好" && !first.sendsReturn)
+        #expect(engine.localSmartReadings.isEmpty)
+        #expect(engine.enter().sendsReturn)
+        engine.omitsTones = true
+        var committed = ""
+        for _ in 0..<20 {
+            for key in "su" { committed += engine.handleSoftKey(String(key)).text }
+        }
+        #expect(!committed.isEmpty)
+        #expect(engine.readingText.count == engine.touchSmartCells.count * 2)
+        #expect(engine.localSmartReadings.joined() == engine.readingText)
+        #expect(!engine.backspace().deletesBackward)
+        #expect(engine.localSmartReadings.joined() == engine.readingText)
+        #expect(engine.lastError == nil)
     }
 
     @Test func hanyuPinyinReusesTheNativeTouchAndHardwareInputPaths() throws {
@@ -175,7 +417,8 @@ struct GuanyinmaIntegrationTests {
 
             type(untoned, in: engine)
             let entered = engine.enter()
-            #expect(entered.text == "你好" && entered.sendsReturn)
+            #expect(entered.text == "你好" && !entered.sendsReturn)
+            #expect(engine.enter().sendsReturn)
 
             type(toned, in: engine)
             if layout == .hsu {
@@ -196,7 +439,64 @@ struct GuanyinmaIntegrationTests {
         let hardware = try fixture.engine(hardware: true, layout: .hanyuPinyin)
         hardware.omitsTones = true
         type("nihao", in: hardware, hardware: true)
-        #expect(!hardware.hasPendingPhoneticInput && hardware.displayedCandidates.isEmpty)
+        #expect(!hardware.usesTouchPhoneticGrid)
+        #expect(hardware.enter().text == "你好")
+    }
+
+    @Test func omissionSpaceOnlySpecifiesTheFinalFirstToneAndKeepsEarlierSources() throws {
+        let fixture = try Fixture()
+        let engine = try fixture.engine()
+        engine.omitsTones = true
+        type("ejo2u/u.cp2jia8", in: engine)
+        let raw = ["ㄍㄨㄟ", "ㄉㄧㄥ", "ㄧㄡ", "ㄏㄣ", "ㄉㄨㄛ", "ㄇㄚ"]
+        #expect(engine.localSmartReadings == raw)
+        #expect(engine.phoneticSpaceIsFirstTone)
+        #expect(engine.space() == .update)
+        #expect(!engine.phoneticSpaceIsFirstTone)
+        #expect(engine.localSmartReadings == raw)
+        #expect(engine.selectTouchSmartCell(5))
+        let mother = try #require(engine.displayedCandidates.firstIndex(of: "媽"))
+        #expect(engine.selectDisplayedCandidate(mother) == .update)
+        #expect(engine.space() == .update)
+        #expect(engine.localSmartReadings == raw + [""])
+        #expect(engine.selectTouchSmartCell(1))
+        let ding = try #require(engine.displayedCandidates.firstIndex(of: "丁"))
+        #expect(engine.selectDisplayedCandidate(ding) == .update)
+        #expect(engine.localSmartReadings == raw + [""])
+        #expect(!engine.backspace().deletesBackward)
+        #expect(engine.space() == .update)
+        #expect(engine.enter().text == "規丁有很多媽 ")
+        #expect(engine.localSmartReadings.isEmpty)
+        #expect(engine.enter().sendsReturn)
+        #expect(engine.lastError == nil)
+    }
+
+    @Test func physicalEditorSpaceCompletesOnlyTheLastFirstToneThenInsertsABlank() throws {
+        let fixture = try Fixture()
+        let engine = try fixture.engine(hardware: true)
+        engine.omitsTones = true
+        type("ejo2u/u.cp2jia8", in: engine, hardware: true)
+        #expect(engine.space() == .update)
+        #expect(!engine.completedSmartText.hasSuffix(" "))
+        #expect(engine.displayedCandidates.isEmpty)
+        #expect(engine.space() == .update)
+        #expect(engine.completedSmartText.hasSuffix(" "))
+        let first = engine.enter()
+        #expect(first.text.count == 7 && first.text.hasSuffix(" "))
+        for (layout, toned) in [
+            (BopomofoKeyboardLayout.standard, "su3cl3"),
+            (.hsu, "nefhwf"), (.eten, "ne3hz3"), (.eten26, "nejhzj"),
+            (.hanyuPinyin, "ni3hao3"),
+        ] {
+            _ = engine.setKeyboardLayout(layout)
+            for omit in [false, true] {
+                engine.omitsTones = omit
+                type(toned, in: engine, hardware: true)
+                #expect(engine.space() == .update)
+                #expect(engine.enter().text == "你好 ")
+            }
+        }
+        #expect(engine.lastError == nil)
     }
 
     @Test func toneOmissionPinyinKeepsAnElevenCellWindowWhenTheHostPrefixShifts() throws {
@@ -375,8 +675,9 @@ struct GuanyinmaIntegrationTests {
         var document = "", evictedPrefix = ""
         func applyToHost(_ result: KeyboardInput.Result) {
             let edit = host.update(to: engine.completedSmartText, evictedPrefix: result.text)
-            document.removeLast(edit.deleteCount)
-            document += edit.insertion
+            let suffix = String(document.suffix(edit.preservedSuffix.count))
+            document = String(document.dropLast(edit.deleteCount + edit.preservedSuffix.count))
+                + edit.insertion + suffix
             evictedPrefix += result.text
             engine.acknowledgeHostEffects()
         }

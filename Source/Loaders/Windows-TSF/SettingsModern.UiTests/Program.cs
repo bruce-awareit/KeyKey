@@ -6,7 +6,7 @@ using KeyKeySettings;
 using System.Runtime.InteropServices;
 using System.Text;
 
-internal static class Program
+internal static partial class Program
 {
     private static IReadOnlyList<PhraseRow> LoadRustPhrases()
     {
@@ -93,21 +93,71 @@ internal static class Program
         Console.WriteLine("Phonetic presets, integer slider, unsaved protection and legacy Apply/reopen passed");
     }
 
+    private static void VerifyShiftToggle(MainWindow window, string directory)
+    {
+        var toggle = Control<CheckBox>(window, "ShiftToggle");
+        var timeout = Control<ComboBox>(window, "ShiftToggleTimeout");
+        string[] labels = ["0.3 秒（預設）", "0.5 秒", "1 秒", "5 秒", "不限"];
+        string[] values = ["300", "500", "1000", "5000", "unlimited"];
+        Check(toggle.IsChecked == true && timeout.IsEnabled && timeout.SelectedIndex == 0 &&
+              !timeout.IsEditable && timeout.Items.Cast<string>().SequenceEqual(labels), "Shift defaults/options incorrect");
+        var path = Path.Combine(directory, "com.polobread.chichi77-keykey.windows.plist");
+        for (int i = 0; i < values.Length; ++i)
+        {
+            timeout.SelectedIndex = i;
+            if (i > 0) Check(!App.Updater.CanShutdown, "Shift time changes bypassed unsaved protection");
+            Control<Button>(window, "ApplyButton").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Check(Control<TextBlock>(window, "Status").Text == "設定已套用", "Shift Apply failed");
+            Check(Value(XDocument.Load(path), "ShiftToggleTimeoutMilliseconds") == values[i], "Shift time not saved");
+            var reopened = new MainWindow();
+            Check(Control<ComboBox>(reopened, "ShiftToggleTimeout").SelectedIndex == i, "Shift time not restored");
+            reopened.Close();
+        }
+        toggle.IsChecked = false;
+        Check(!timeout.IsEnabled && timeout.SelectedIndex == 4 && !App.Updater.CanShutdown, "Disabled Shift lost choice or unsaved protection");
+        Control<Button>(window, "ApplyButton").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        var disabled = new MainWindow();
+        Check(Control<CheckBox>(disabled, "ShiftToggle").IsChecked == false &&
+              !Control<ComboBox>(disabled, "ShiftToggleTimeout").IsEnabled &&
+              Control<ComboBox>(disabled, "ShiftToggleTimeout").SelectedIndex == 4, "Disabled Shift not restored");
+        disabled.Close();
+        toggle.IsChecked = true;
+        Check(timeout.IsEnabled && timeout.SelectedIndex == 4, "Re-enabling Shift lost time preference");
+        Control<Button>(window, "ApplyButton").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        SettingsStore.Write(path, new Dictionary<string,string> { ["ShiftToggleTimeoutMilliseconds"] = "invalid" });
+        var invalid = new MainWindow();
+        Check(Control<ComboBox>(invalid, "ShiftToggleTimeout").SelectedIndex == 0 && App.Updater.CanShutdown,
+            "Invalid Shift time did not fall back without marking settings edited");
+        invalid.Close();
+        Console.WriteLine("Shift toggle, five limits, disabled retention, persistence and unsaved protection passed");
+    }
+
     private static void VerifyCapsLock(MainWindow window, string directory)
     {
         var option = Control<CheckBox>(window, "IgnoreCapsLockInChinese");
+        var follow = Control<CheckBox>(window, "ShiftFollowsCapsLock");
         Check(option.IsChecked == true, "Windows Chinese Caps Lock option must default to enabled");
+        Check(follow.IsChecked == false && follow.IsEnabled, "Shift lamp option must default off and be available");
+        follow.IsChecked = true;
         foreach (var enabled in new[] { false, true })
         {
             option.IsChecked = enabled;
+            Check(follow.IsEnabled == enabled && follow.IsChecked == true, "Parent toggle must disable and retain Shift lamp choice");
             Control<Button>(window, "ApplyButton").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             Check(Control<TextBlock>(window, "Status").Text == "設定已套用", "Caps Lock Apply failed");
             var loader = XDocument.Load(Path.Combine(directory, "com.polobread.chichi77-keykey.windows.plist"));
             Check(Value(loader, "IgnoreCapsLockInChinese") == (enabled ? "true" : "false"), "Caps Lock choice not saved");
             var reopened = new MainWindow();
             Check(Control<CheckBox>(reopened, "IgnoreCapsLockInChinese").IsChecked == enabled, "Caps Lock choice not restored");
+            Check(Control<CheckBox>(reopened, "ShiftFollowsCapsLock").IsChecked == true &&
+                Control<CheckBox>(reopened, "ShiftFollowsCapsLock").IsEnabled == enabled, "Shift lamp choice or availability not restored");
             reopened.Close();
         }
+        follow.IsChecked = false;
+        Control<Button>(window, "ApplyButton").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        var off = new MainWindow();
+        Check(Control<CheckBox>(off, "ShiftFollowsCapsLock").IsChecked == false, "Shift lamp opt-out not restored");
+        off.Close();
         Console.WriteLine("Chinese Caps Lock default, disable/enable, Apply and reopen passed");
     }
     private static void VerifySymbolShortcut(MainWindow window, string directory)
@@ -282,12 +332,20 @@ internal static class Program
             VerifyUpdateWindowsCompatibility();
             // Construct real WPF controls and exercise their routed events without
             // opening a desktop window or touching the user's active settings.
-            var app = new App();
-            app.InitializeComponent();
+            // Match App.xaml's theme without its StartupUri: pumping popup
+            // layout must not open another window or initialize its updater.
+#pragma warning disable WPF0001
+            var app = new App { ThemeMode = ThemeMode.System };
+#pragma warning restore WPF0001
             app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
             if (args.Contains("--guanyinma-data"))
                 SettingsStore.Write(SettingsStore.LoaderPath, new Dictionary<string, string> { ["InputCore"] = "Manjusri" });
             var window = new MainWindow();
+            if (args.Contains("--appearance"))
+            {
+                VerifyAppearance(window, directory);
+                window.Close(); return 0;
+            }
             if (args.Contains("--guanyinma-data"))
             {
                 VerifyGuanyinmaData(window); window.Close(); return 0;
@@ -311,6 +369,12 @@ internal static class Program
                     using var output = File.Create(previewPath);
                     encoder.Save(output);
                 }
+                window.Close();
+                return 0;
+            }
+            if (args.Contains("--shift-toggle"))
+            {
+                VerifyShiftToggle(window, directory);
                 window.Close();
                 return 0;
             }
@@ -370,12 +434,14 @@ internal static class Program
             var apply = Control<Button>(window, "ApplyButton");
             var keys = Control<ComboBox>(window, "CandidateSelectionKeys");
             var size = Control<Slider>(window, "ComposingTextBufferSize");
-            Check((string)keys.SelectedItem == "12345678" && size.Value == 10 &&
+            var omitTone = Control<CheckBox>(window, "OmitTone");
+            Check((string)keys.SelectedItem == "12345678" && size.Value == 10 && omitTone.IsChecked == false &&
                 Control<CheckBox>(window, "ShowCandidateListWithSpace").IsChecked == false &&
                 Control<CheckBox>(window, "SimplifiedChineseOutput").IsChecked == false,
                 "Smart defaults changed");
             keys.SelectedIndex = 1;
             size.Value = 15;
+            omitTone.IsChecked = true;
             apply.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             Check(status.Text.Contains("至少顯示一種"), "Empty mode selection was not rejected");
             Control<CheckBox>(window, "ShowSimplex").IsChecked = true;
@@ -397,8 +463,8 @@ internal static class Program
                   Value(cangjieSaved, "ComposeWhileTyping") == "true",
                   "Cangjie prefix choices did not persist");
             var smart = XDocument.Load(Path.Combine(directory, "com.polobread.chichi77-keykey.windows.SmartMandarin.plist"));
-            Check(Value(smart, "CandidateSelectionKeys") == "asdfghjk" && Value(smart, "ComposingTextBufferSize") == "15",
-                "Advanced settings did not persist");
+            Check(Value(smart, "CandidateSelectionKeys") == "asdfghjk" && Value(smart, "ComposingTextBufferSize") == "15" &&
+                Value(smart, "OmitTone") == "true", "Advanced settings did not persist");
             var phraseText = Control<TextBox>(window, "PhraseText");
             var phraseReading = Control<TextBox>(window, "PhraseReading");
             phraseReading.Text = "手動讀音";
@@ -450,18 +516,21 @@ internal static class Program
                   Control<CheckBox>(reopened, "SimplexClearOnError").IsChecked == false,
                 "Settings did not survive reopening");
             Check((string)Control<ComboBox>(reopened, "CandidateSelectionKeys").SelectedItem == "asdfghjk" &&
-                Control<Slider>(reopened, "ComposingTextBufferSize").Value == 15, "Advanced settings did not reopen");
+                Control<Slider>(reopened, "ComposingTextBufferSize").Value == 15 &&
+                Control<CheckBox>(reopened, "OmitTone").IsChecked == true, "Advanced settings did not reopen");
             Control<DataGrid>(reopened, "UserPhrases").SelectedItem =
                 Control<DataGrid>(reopened, "UserPhrases").Items.Cast<PhraseRow>().Single(p => p.Text == "銀航");
             Check(Control<TextBox>(reopened, "PhraseReading").Text == "ㄧㄣˊ,ㄏㄤˊ",
                 "Saved reading lost on reopen selection");
             Control<RadioButton>(reopened, "DefaultChineseMode").IsChecked = true;
+            Control<CheckBox>(reopened, "OmitTone").IsChecked = false;
             Control<Button>(reopened, "ApplyButton").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             Check(Control<TextBlock>(reopened, "Status").Text == "設定已套用", "Restore Chinese startup mode failed");
             reopened.Close();
             var chineseReopened = new MainWindow();
-            Check(Control<RadioButton>(chineseReopened, "DefaultChineseMode").IsChecked == true,
-                "Chinese startup mode did not survive reopening");
+            Check(Control<RadioButton>(chineseReopened, "DefaultChineseMode").IsChecked == true &&
+                Control<CheckBox>(chineseReopened, "OmitTone").IsChecked == false,
+                "Chinese startup mode or disabled tone omission did not survive reopening");
             VerifyUpdateShutdownProtection(chineseReopened);
             VerifyDiagnosticSwitch(chineseReopened);
             chineseReopened.Close();
